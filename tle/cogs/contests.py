@@ -425,7 +425,11 @@ class Contests(commands.Cog):
         body = []
         for handle, standing in handle_standings:
             label = _UNOFFICIAL_LABELS.get(standing.party.participantType, '')
-            tokens = [standing.rank or '—', handle + label + ':', maybe_int(standing.points)]
+            tokens = [
+                standing.rank or '—',
+                handle + label + ':',
+                maybe_int(standing.points),
+            ]
             for problem_result in standing.problemResults:
                 score = ''
                 if problem_result.points:
@@ -601,7 +605,9 @@ class Contests(commands.Cog):
 
         await ctx.channel.send(embed=self._make_contest_embed_for_ranklist(ranklist))
         if show_official or contest_id >= cf.GYM_ID_THRESHOLD:
-            await self._show_ranklist(ctx.channel, contest_id, handles, ranklist, ctx=ctx)
+            await self._show_ranklist(
+                ctx.channel, contest_id, handles, ranklist, ctx=ctx
+            )
             return
 
         await self._show_public_ranklist(ctx, handles, ranklist)
@@ -611,10 +617,14 @@ class Contests(commands.Cog):
     ) -> None:
         contest_id = ranklist.contest.id
         official = self._ranklist_pages(contest_id, handles, ranklist)
-        content, embed = official[0] if official else ('Generating ranklist, please wait...', None)
+        content, embed = (
+            official[0] if official else ('Generating ranklist, please wait...', None)
+        )
         initial_view = None
         if len(official) > 1:
-            initial_view = paginator.PaginatorView(official, timeout=_STANDINGS_PAGINATE_WAIT_TIME)
+            initial_view = paginator.PaginatorView(
+                official, timeout=_STANDINGS_PAGINATE_WAIT_TIME
+            )
             message = await ctx.send(content, embed=embed, view=initial_view)
             initial_view.message = message
         else:
@@ -624,8 +634,11 @@ class Contests(commands.Cog):
             ranklist.contest, ranklist.problems, handles
         )
         pages = (
-            official if unavailable or not unofficial
-            else self._ranklist_pages(contest_id, handles, ranklist, unofficial=unofficial)
+            official
+            if unavailable or not unofficial
+            else self._ranklist_pages(
+                contest_id, handles, ranklist, unofficial=unofficial
+            )
         )
         if official and pages == official:
             return
@@ -633,18 +646,25 @@ class Contests(commands.Cog):
             initial_view.stop()
         with suppress(discord.NotFound):
             if not pages:
-                await message.edit(content='No standings available for the requested handles.')
+                await message.edit(
+                    content='No standings available for the requested handles.'
+                )
                 return
             content, embed = pages[0]
             if len(pages) == 1:
                 await message.edit(content=content, embed=embed)
             else:
-                view = paginator.PaginatorView(pages, timeout=_STANDINGS_PAGINATE_WAIT_TIME)
+                view = paginator.PaginatorView(
+                    pages, timeout=_STANDINGS_PAGINATE_WAIT_TIME
+                )
                 view.message = message
                 await message.edit(content=content, embed=embed, view=view)
 
     async def _public_unofficial_standings(
-        self, contest: cf.Contest, problems: list[cf.Problem], handles: list[str],
+        self,
+        contest: cf.Contest,
+        problems: list[cf.Problem],
+        handles: list[str],
     ) -> tuple[list[tuple[str, cf.RanklistRow]], int]:
         async def fetch(handle: str):
             for attempt in range(2):
@@ -654,14 +674,18 @@ class Contests(commands.Cog):
                     )
                 except (cf.CodeforcesApiError, TimeoutError) as error:
                     if attempt == 1:
-                        self.logger.info('Unofficial standings unavailable for %s: %s', handle, error)
+                        self.logger.info(
+                            'Unofficial standings unavailable for %s: %s', handle, error
+                        )
             return None
 
         base_points = {problem.index: problem.points for problem in problems}
         empty = cf.ProblemResult(0, None, 0, 'FINAL', None)
         rows = []
         unavailable = 0
-        for chunk in paginator.chunkify(list({h.casefold(): h for h in handles}.values()), 5):
+        for chunk in paginator.chunkify(
+            list({h.casefold(): h for h in handles}.values()), 5
+        ):
             submissions = await asyncio.gather(*(fetch(handle) for handle in chunk))
             for handle, entries in zip(chunk, submissions, strict=True):
                 if entries is None:
@@ -674,7 +698,10 @@ class Contests(commands.Cog):
                     elapsed = sub['relativeTimeSeconds']
                     if mode not in _UNOFFICIAL_LABELS or elapsed < 0:
                         continue
-                    if contest.durationSeconds is not None and elapsed > contest.durationSeconds:
+                    if (
+                        contest.durationSeconds is not None
+                        and elapsed > contest.durationSeconds
+                    ):
                         continue
                     start = party.get('startTimeSeconds')
                     if start is None:
@@ -682,24 +709,42 @@ class Contests(commands.Cog):
                     sessions[mode, start].append(sub)
 
                 for mode in _UNOFFICIAL_LABELS:
-                    latest = max((start for kind, start in sessions if kind == mode), default=None)
+                    latest = max(
+                        (start for kind, start in sessions if kind == mode),
+                        default=None,
+                    )
                     if latest is None:
                         continue
                     ordered = sorted(
-                        sessions[mode, latest], key=lambda sub: (sub['creationTimeSeconds'], sub['id'])
+                        sessions[mode, latest],
+                        key=lambda sub: (sub['creationTimeSeconds'], sub['id']),
                     )
-                    results = vc_rating.problem_results_for(ordered, contest.type, base_points)
+                    results = vc_rating.problem_results_for(
+                        ordered, contest.type, base_points
+                    )
                     results = [results.get(index, empty) for index in base_points]
                     party = cf.Party(
-                        contest.id, [cf.Member(handle)], mode, None, None, False, None, latest
+                        contest.id,
+                        [cf.Member(handle)],
+                        mode,
+                        None,
+                        None,
+                        False,
+                        None,
+                        latest,
                     )
-                    rows.append((handle, cf.RanklistRow(
-                        party,
-                        0,
-                        sum(result.points for result in results),
-                        sum(result.penalty or 0 for result in results),
-                        results,
-                    )))
+                    rows.append(
+                        (
+                            handle,
+                            cf.RanklistRow(
+                                party,
+                                0,
+                                sum(result.points for result in results),
+                                sum(result.penalty or 0 for result in results),
+                                results,
+                            ),
+                        )
+                    )
         return rows, unavailable
 
     async def _show_ranklist(
@@ -714,7 +759,9 @@ class Contests(commands.Cog):
         *,
         unofficial: Sequence[tuple[str, cf.RanklistRow]] = (),
     ) -> None:
-        pages = self._ranklist_pages(contest_id, handles, ranklist, vc=vc, unofficial=unofficial)
+        pages = self._ranklist_pages(
+            contest_id, handles, ranklist, vc=vc, unofficial=unofficial
+        )
         if pages:
             await paginator.paginate(
                 channel,
@@ -724,10 +771,15 @@ class Contests(commands.Cog):
                 ctx=ctx,
             )
             return
-        error = f'None of the handles are present in the ranklist of `{ranklist.contest.name}`'
+        error = (
+            'None of the handles are present in the ranklist of '
+            f'`{ranklist.contest.name}`'
+        )
         if not vc:
             raise ContestCogError(error)
-        await channel.send(embed=discord_common.embed_alert(error), delete_after=delete_after)
+        await channel.send(
+            embed=discord_common.embed_alert(error), delete_after=delete_after
+        )
 
     def _ranklist_pages(
         self,
@@ -761,13 +813,19 @@ class Contests(commands.Cog):
         handle_standings.extend(unofficial)
         if unofficial:
             handle_standings.sort(
-                key=lambda data: (-data[1].points, data[1].penalty, data[1].rank or float('inf'))
+                key=lambda data: (
+                    -data[1].points,
+                    data[1].penalty,
+                    data[1].rank or float('inf'),
+                )
             )
         else:
             handle_standings.sort(key=lambda data: data[1].rank)
         deltas = (
             [
-                ranklist.get_delta(handle) if row.party.participantType == 'CONTESTANT' else None
+                ranklist.get_delta(handle)
+                if row.party.participantType == 'CONTESTANT'
+                else None
                 for handle, row in handle_standings
             ]
             if ranklist.is_rated
@@ -790,7 +848,8 @@ class Contests(commands.Cog):
                     None,
                     discord_common.cf_color_embed(
                         title='Published rating changes',
-                        description='Problem scores unavailable.\n\n' + '\n'.join(chunk),
+                        description='Problem scores unavailable.\n\n'
+                        + '\n'.join(chunk),
                     ),
                 )
                 for chunk in paginator.chunkify(lines, _STANDINGS_PER_PAGE)
@@ -798,7 +857,8 @@ class Contests(commands.Cog):
         return pages
 
     @commands.command(
-        brief='Start a rated vc.', usage='<contest_id> <@user1 @user2 ...>',
+        brief='Start a rated vc.',
+        usage='<contest_id> <@user1 @user2 ...>',
         aliases=['vcrated'],
     )
     async def ratedvc(
@@ -835,10 +895,13 @@ class Contests(commands.Cog):
                 submissions = await vc_rating.get_submissions(contest_id, handle)
             except cf.CodeforcesApiError as error:
                 raise ContestCogError(
-                    f'Cannot verify Codeforces submissions for {handle} in this contest.'
+                    'Cannot verify Codeforces submissions '
+                    f'for {handle} in this contest.'
                 ) from error
             if any(sub.get('verdict') != 'COMPILATION_ERROR' for sub in submissions):
-                raise ContestCogError(f'{handle} already has submissions in this contest.')
+                raise ContestCogError(
+                    f'{handle} already has submissions in this contest.'
+                )
         start_time = time.time()
         finish_time = start_time + contest.durationSeconds + _RATED_VC_EXTRA_TIME
         await self.bot.user_db.create_rated_vc(
@@ -874,10 +937,9 @@ class Contests(commands.Cog):
             pending = []
             for candidate_id in await self.bot.user_db.get_ongoing_rated_vc_ids():
                 vc = await self.bot.user_db.get_rated_vc(candidate_id)
-                if (
-                    str(vc.guild_id) == str(ctx.guild.id)
-                    and await self.bot.user_db.get_rated_vc_user_ids(candidate_id)
-                ):
+                if str(vc.guild_id) == str(
+                    ctx.guild.id
+                ) and await self.bot.user_db.get_rated_vc_user_ids(candidate_id):
                     pending.append(
                         f'`{candidate_id}` · Contest {vc.contest_id} · ends '
                         f'<t:{int(vc.finish_time)}:R>'
@@ -889,7 +951,11 @@ class Contests(commands.Cog):
             return
 
         vc = await self.bot.user_db.get_rated_vc(vc_id)
-        if vc is None or str(vc.guild_id) != str(ctx.guild.id) or vc.status != RatedVC.ONGOING:
+        if (
+            vc is None
+            or str(vc.guild_id) != str(ctx.guild.id)
+            or vc.status != RatedVC.ONGOING
+        ):
             raise ContestCogError('No pending virtual with that ID on this server.')
         if time.time() < vc.finish_time:
             raise ContestCogError('Wait until the virtual contest has ended.')
@@ -926,7 +992,9 @@ class Contests(commands.Cog):
         try:
             report = json.loads(stdout)
         except ValueError as error:
-            raise ContestCogError('The recovery tool returned an invalid report.') from error
+            raise ContestCogError(
+                'The recovery tool returned an invalid report.'
+            ) from error
         if 'error' in report:
             raise ContestCogError(report['error'])
         return report
@@ -947,10 +1015,15 @@ class Contests(commands.Cog):
         if report.get('method') == 'local_elo':
             title = 'VC results · local Elo'
             if not lines:
-                lines.append('No virtual submissions were recorded during this session.')
+                lines.append(
+                    'No virtual submissions were recorded during this session.'
+                )
             absent = report.get('absent', [])
             if lines and absent and report['participants']:
-                lines.append('No submissions: ' + ', '.join(discord.utils.escape_markdown(h) for h in absent))
+                lines.append(
+                    'No submissions: '
+                    + ', '.join(discord.utils.escape_markdown(h) for h in absent)
+                )
             return f'{title} · Contest {report["contest_id"]}', lines
         title = 'Estimated VC ratings saved' if applied else 'VC estimates need review'
         return f'{title} · Contest {report["contest_id"]}', lines
@@ -960,7 +1033,12 @@ class Contests(commands.Cog):
         ctx: commands.Context, title: str, lines: list[str]
     ) -> None:
         pages = [
-            (None, discord_common.cf_color_embed(title=title, description='\n'.join(chunk)))
+            (
+                None,
+                discord_common.cf_color_embed(
+                    title=title, description='\n'.join(chunk)
+                ),
+            )
             for chunk in paginator.chunkify(lines, _STANDINGS_PER_PAGE)
         ]
         await paginator.paginate(ctx.channel, pages, wait_time=5 * 60, ctx=ctx)
@@ -982,14 +1060,27 @@ class Contests(commands.Cog):
                     and await self.bot.user_db.get_rated_vc_user_ids(vc_id)
                 ):
                     await self._recover_public_vc(vc_id, vc.guild_id, publish=True)
-            except (cf.CodeforcesApiError, ContestCogError, discord.HTTPException, OSError) as error:
-                self.logger.warning('Could not process rated virtual %s: %s', vc_id, error)
+            except (
+                cf.CodeforcesApiError,
+                ContestCogError,
+                discord.HTTPException,
+                OSError,
+            ) as error:
+                self.logger.warning(
+                    'Could not process rated virtual %s: %s', vc_id, error
+                )
         await self._publish_rated_vc_results()
 
     async def _publish_rated_vc_results(self) -> None:
-        for vc_id, guild_id, payload in await self.bot.user_db.unpublished_rated_vc_results():
+        for (
+            vc_id,
+            guild_id,
+            payload,
+        ) in await self.bot.user_db.unpublished_rated_vc_results():
             channel_id = await self.bot.user_db.get_rated_vc_channel(guild_id)
-            channel = self.bot.get_channel(channel_id) if channel_id is not None else None
+            channel = (
+                self.bot.get_channel(channel_id) if channel_id is not None else None
+            )
             if channel is None:
                 self.logger.warning('Cannot find channel for rated virtual %s', vc_id)
                 continue
@@ -998,9 +1089,12 @@ class Contests(commands.Cog):
             title, lines = self._vc_recovery_message(report)
             nonce = f'tle-vc-{vc_id}-{int(report["applied"])}'
             pages = [
-                (None, discord_common.cf_color_embed(
-                    title=title, description='\n'.join(chunk)
-                ))
+                (
+                    None,
+                    discord_common.cf_color_embed(
+                        title=title, description='\n'.join(chunk)
+                    ),
+                )
                 for chunk in paginator.chunkify(lines, _STANDINGS_PER_PAGE)
             ]
             try:
@@ -1008,10 +1102,14 @@ class Contests(commands.Cog):
                     message = await channel.send(embed=pages[0][1], nonce=nonce)
                 else:
                     view = paginator.PaginatorView(pages, timeout=5 * 60)
-                    message = await channel.send(embed=pages[0][1], view=view, nonce=nonce)
+                    message = await channel.send(
+                        embed=pages[0][1], view=view, nonce=nonce
+                    )
                     view.message = message
             except discord.HTTPException as error:
-                self.logger.warning('Could not announce rated virtual %s: %s', vc_id, error)
+                self.logger.warning(
+                    'Could not announce rated virtual %s: %s', vc_id, error
+                )
                 continue
             await self.bot.user_db.mark_rated_vc_result_published(vc_id, message.id)
 

@@ -1273,20 +1273,24 @@ class UserDbConn:
 
     async def has_rated_vc_result(self, vc_id: int) -> bool:
         row = await self._fetchone(
-            "SELECT 1 FROM rated_vc_result WHERE vc_id = ? AND json_extract(payload, '$.applied') = 1",
+            'SELECT 1 FROM rated_vc_result WHERE vc_id = ? '
+            "AND json_extract(payload, '$.applied') = 1",
             params=(vc_id,),
         )
         return row is not None
 
     async def unpublished_rated_vc_results(self) -> list[Any]:
-        return await self._fetchall("""
+        return await self._fetchall(
+            """
             SELECT result.vc_id, vc.guild_id, result.payload
             FROM rated_vc_result result
             JOIN rated_vcs vc ON vc.id = result.vc_id
             WHERE result.message_id IS NULL
               AND (vc.status = ? OR json_extract(result.payload, '$.applied') = 1)
             ORDER BY vc.finish_time DESC
-        """, params=(RatedVC.ONGOING,))
+        """,
+            params=(RatedVC.ONGOING,),
+        )
 
     async def mark_rated_vc_result_published(self, vc_id: int, message_id: int) -> None:
         await self.conn.execute(

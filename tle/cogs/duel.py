@@ -410,7 +410,8 @@ class Dueling(commands.Cog):
         )
         view.message = await ctx.send(
             f'{ctx.author.mention} is challenging'
-            f' {opponent.mention} to a rated duel (difficulty {problem.rating})!\n\u200b',
+            f' {opponent.mention} to a rated duel '
+            f'(difficulty {problem.rating})!\n\u200b',
             view=view,
         )
 

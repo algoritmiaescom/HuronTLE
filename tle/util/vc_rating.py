@@ -17,15 +17,20 @@ class VirtualRatingError(Exception):
 
 async def get_contest(contest_id):
     payload = await cf._query_api(
-        'contest.list', {'gym': str(contest_id >= cf.GYM_ID_THRESHOLD).lower()},
+        'contest.list',
+        {'gym': str(contest_id >= cf.GYM_ID_THRESHOLD).lower()},
         method='GET',
     )
     for contest in payload:
         if contest['id'] == contest_id:
             if contest['phase'] != 'FINISHED' or not contest.get('durationSeconds'):
-                raise VirtualRatingError('This contest must be finished and have a published duration.')
+                raise VirtualRatingError(
+                    'This contest must be finished and have a published duration.'
+                )
             return cf.make_from_dict(cf.Contest, contest)
-    raise VirtualRatingError('This contest is not listed as a public Codeforces round or Gym.')
+    raise VirtualRatingError(
+        'This contest is not listed as a public Codeforces round or Gym.'
+    )
 
 
 async def get_submissions(contest_id, handle):
@@ -54,18 +59,25 @@ def virtual_submissions(submissions, start, end, duration):
             sessions[joined].append(sub)
     if not sessions:
         return []
-    return sorted(sessions[min(sessions)], key=lambda sub: (sub['creationTimeSeconds'], sub['id']))
+    return sorted(
+        sessions[min(sessions)], key=lambda sub: (sub['creationTimeSeconds'], sub['id'])
+    )
 
 
 def scores_for(submissions_by_handle, contest_type):
     """Return comparable score tuples and the scoring method for this VC."""
-    judged = [submission for entries in submissions_by_handle.values() for submission in entries]
+    judged = [
+        submission
+        for entries in submissions_by_handle.values()
+        for submission in entries
+    ]
     if any(sub.get('verdict') in _UNJUDGED for sub in judged):
         raise VirtualRatingError('Some virtual submissions are still being judged.')
 
     mode = contest_type
     if mode == 'CF' and any(
-        sub['verdict'] == 'OK' and sub['problem'].get('points') is None for sub in judged
+        sub['verdict'] == 'OK' and sub['problem'].get('points') is None
+        for sub in judged
     ):
         mode = 'ICPC'
     if mode == 'IOI' and (
@@ -111,7 +123,9 @@ def problem_results_for(submissions, mode, base_points=None):
                 if base is None and base_points is not None:
                     base = base_points.get(index)
                 base = int(base or 0)
-                points = max(base * 3 // 10, base - base * minutes // 250 - 50 * attempts[index])
+                points = max(
+                    base * 3 // 10, base - base * minutes // 250 - 50 * attempts[index]
+                )
             else:
                 points = 1
                 penalty = minutes + 20 * attempts[index]
@@ -130,14 +144,22 @@ def elo_deltas(ratings, scores):
     handles = sorted(scores)
     raw = dict.fromkeys(handles, 0.0)
     for first, second in combinations(handles, 2):
-        actual = 1 if scores[first] > scores[second] else 0 if scores[first] < scores[second] else 0.5
+        actual = (
+            1
+            if scores[first] > scores[second]
+            else 0
+            if scores[first] < scores[second]
+            else 0.5
+        )
         difference = (ratings[second] - ratings[first]) / 400
         expected = 1 / (1 + 10 ** max(-300, min(300, difference)))
         delta = _K * (actual - expected) / (len(handles) - 1)
         raw[first] += delta
         raw[second] -= delta
     rounded = {handle: math.floor(raw[handle]) for handle in handles}
-    remainders = sorted(handles, key=lambda handle: raw[handle] - rounded[handle], reverse=True)
+    remainders = sorted(
+        handles, key=lambda handle: raw[handle] - rounded[handle], reverse=True
+    )
     for handle in remainders[: -sum(rounded.values())]:
         rounded[handle] += 1
     return rounded

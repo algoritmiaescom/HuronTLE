@@ -122,7 +122,6 @@ class Meta(commands.Cog):
         ]
         await ctx.send('```' + '\n'.join(msg) + '```')
 
-
     @meta.command(brief='Make bot leave specific guild', with_app_command=False)
     @commands.is_owner()
     async def leave(self, ctx: commands.Context, *, guild_name: str) -> None:
@@ -132,6 +131,7 @@ class Meta(commands.Cog):
             return
         await guild.leave()
         await ctx.send(f':ok_hand: Left guild: {guild.name} ({guild.id})')
+
 
 async def setup(bot: commands.Bot) -> None:
     await bot.add_cog(Meta(bot))

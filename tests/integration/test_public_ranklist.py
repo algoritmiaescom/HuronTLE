@@ -25,7 +25,9 @@ async def test_ranklist_omits_handles_without_standings_or_ratings():
     contest = cf.Contest(2289, 'Round 1137', 0, 7200, 'CF', 'FINISHED', None)
     ranklist = Ranklist(contest, [], [], time.time(), is_rated=True)
     ranklist.rating_changes_by_handle = {
-        'rateduser': cf.RatingChange(2289, contest.name, 'RatedUser', 3000, 0, 1500, 1520)
+        'rateduser': cf.RatingChange(
+            2289, contest.name, 'RatedUser', 3000, 0, 1500, 1520
+        )
     }
     cache = SimpleNamespace(get_contest=lambda _: contest)
     bot = SimpleNamespace(cf_cache=SimpleNamespace(contest_cache=cache))
@@ -36,7 +38,9 @@ async def test_ranklist_omits_handles_without_standings_or_ratings():
         patch.object(cf, '_query_api', AsyncMock()) as query,
         patch.object(paginator, 'paginate', AsyncMock()) as paginate,
     ):
-        await cog._show_ranklist(channel, contest.id, ['RATEDUSER', 'virtualuser'], ranklist)
+        await cog._show_ranklist(
+            channel, contest.id, ['RATEDUSER', 'virtualuser'], ranklist
+        )
         with pytest.raises(ContestCogError, match='None of the handles are present'):
             await cog._show_ranklist(channel, contest.id, ['virtualuser'], ranklist)
 
@@ -78,19 +82,27 @@ async def test_unofficial_rows_share_table_without_deltas():
     with (
         patch(
             'tle.util.vc_rating.get_submissions',
-            AsyncMock(side_effect=[
-                [submission('PRACTICE', 120)],
-                [submission('VIRTUAL', 120), submission('VIRTUAL', 7300)],
-                [submission('OUT_OF_COMPETITION', 120, 'WRONG_ANSWER'),
-                 submission('OUT_OF_COMPETITION', 600)],
-            ]),
+            AsyncMock(
+                side_effect=[
+                    [submission('PRACTICE', 120)],
+                    [submission('VIRTUAL', 120), submission('VIRTUAL', 7300)],
+                    [
+                        submission('OUT_OF_COMPETITION', 120, 'WRONG_ANSWER'),
+                        submission('OUT_OF_COMPETITION', 600),
+                    ],
+                ]
+            ),
         ),
         patch.object(paginator, 'paginate', AsyncMock()) as paginate,
     ):
         handles = ['Official', 'Virtual', 'Outside']
-        rows, failed = await cog._public_unofficial_standings(contest, [problem], handles)
+        rows, failed = await cog._public_unofficial_standings(
+            contest, [problem], handles
+        )
         assert failed == 0
-        await cog._show_ranklist(channel, contest.id, handles, ranklist, unofficial=rows)
+        await cog._show_ranklist(
+            channel, contest.id, handles, ranklist, unofficial=rows
+        )
 
     ((table, embed),) = paginate.await_args.args[1]
     assert embed is None
@@ -140,11 +152,12 @@ async def test_public_ranklist_edits_once_after_both_unofficial_modes_arrive():
 async def test_ranklist_reuses_empty_submission_results():
     from tle.cogs.contests import _ranklist_submissions
 
-    with patch('tle.util.vc_rating.get_submissions', AsyncMock(return_value=[])) as fetch:
+    with patch(
+        'tle.util.vc_rating.get_submissions', AsyncMock(return_value=[])
+    ) as fetch:
         for _ in range(2):
             assert await _ranklist_submissions(9999, 'unratedtester') == []
     fetch.assert_awaited_once_with(9999, 'unratedtester')
-
 
 
 async def test_ranklist_caches_missing_handles_without_blocking_unofficial_rows():
@@ -155,7 +168,9 @@ async def test_ranklist_caches_missing_handles_without_blocking_unofficial_rows(
 
     async def submissions(contest_id, handle):
         if handle == 'oldhandle':
-            raise cf.TrueApiError('HTTP Error 400, handle: User with handle OldHandle not found')
+            raise cf.TrueApiError(
+                'HTTP Error 400, handle: User with handle OldHandle not found'
+            )
         return [
             {
                 'id': index,
@@ -168,9 +183,13 @@ async def test_ranklist_caches_missing_handles_without_blocking_unofficial_rows(
             for index, mode in enumerate(['VIRTUAL', 'OUT_OF_COMPETITION'])
         ]
 
-    with patch('tle.util.vc_rating.get_submissions', AsyncMock(side_effect=submissions)) as fetch:
+    with patch(
+        'tle.util.vc_rating.get_submissions', AsyncMock(side_effect=submissions)
+    ) as fetch:
         for _ in range(2):
-            rows, unavailable = await cog._public_unofficial_standings(contest, [problem], handles)
+            rows, unavailable = await cog._public_unofficial_standings(
+                contest, [problem], handles
+            )
             assert unavailable == 0
             assert [(handle, row.party.participantType) for handle, row in rows] == [
                 ('ValidHandle', 'VIRTUAL'),

@@ -196,7 +196,9 @@ async def test_upsolve_pages_and_selection(cog_env, problem_count):
             'tle.util.codeforces_common.resolve_handles',
             AsyncMock(return_value=('tourist',)),
         ),
-        patch('tle.util.codeforces_api.user.status', AsyncMock(return_value=[attempted])),
+        patch(
+            'tle.util.codeforces_api.user.status', AsyncMock(return_value=[attempted])
+        ),
     ):
         await Codeforces.upsolve.callback(cog, ctx)
         sent = ctx.send.await_args.kwargs
@@ -245,7 +247,9 @@ async def test_upsolve_shows_pages_with_an_active_challenge(cog_env, choice):
             'tle.util.codeforces_common.resolve_handles',
             AsyncMock(return_value=('tourist',)),
         ),
-        patch('tle.util.codeforces_api.user.status', AsyncMock(return_value=[attempted])),
+        patch(
+            'tle.util.codeforces_api.user.status', AsyncMock(return_value=[attempted])
+        ),
     ):
         await Codeforces.upsolve.callback(cog, ctx, choice)
 
@@ -272,7 +276,12 @@ async def test_upsolve_random_uses_all_eligible_problems(cog_env):
     too_hard = _make_problem(name='Too hard', rating=3500)
     other_contest = _make_problem(contestId=2, name='Other contest', rating=3000)
     special = _make_problem(name='Special', rating=3000, tags=['*special problem'])
-    bot.cf_cache.problem_cache.problems = eligible + [solved, too_hard, other_contest, special]
+    bot.cf_cache.problem_cache.problems = eligible + [
+        solved,
+        too_hard,
+        other_contest,
+        special,
+    ]
     participation = _make_submission(solved)
     participation = participation._replace(
         author=participation.author._replace(participantType='OUT_OF_COMPETITION')
@@ -297,7 +306,9 @@ async def test_upsolve_random_uses_all_eligible_problems(cog_env):
 
 
 @pytest.mark.parametrize('selected_index', [0, 2])
-async def test_gitgud_random_samples_eligible_problems_and_stores_actual_delta(cog_env, selected_index):
+async def test_gitgud_random_samples_eligible_problems_and_stores_actual_delta(
+    cog_env, selected_index
+):
     cog, ctx, bot, _ = cog_env
     eligible = [
         _make_problem(name='Lower bound', rating=2600),
@@ -332,8 +343,13 @@ async def test_gitgud_random_samples_eligible_problems_and_stores_actual_delta(c
             'tle.util.codeforces_common.is_nonstandard_problem',
             side_effect=lambda problem: problem.is_special(),
         ),
-        patch('tle.util.codeforces_common.is_contest_writer', side_effect=lambda cid, _: cid == 2),
-        patch('tle.cogs.codeforces.random.choice', return_value=eligible[selected_index]) as choose,
+        patch(
+            'tle.util.codeforces_common.is_contest_writer',
+            side_effect=lambda cid, _: cid == 2,
+        ),
+        patch(
+            'tle.cogs.codeforces.random.choice', return_value=eligible[selected_index]
+        ) as choose,
     ):
         await Codeforces.gitgud.callback(cog, ctx, 'RANDOM')
 
