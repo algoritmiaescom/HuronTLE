@@ -913,8 +913,7 @@ class Contests(commands.Cog):
         )
         title = f'Starting {contest.name} for:'
         msg = '\n'.join(
-            f'[{discord.utils.escape_markdown(handle)}]({cf.PROFILE_BASE_URL}{handle})'
-            for handle in handles
+            f'[{handle}]({cf.PROFILE_BASE_URL}{handle})' for handle in handles
         )
         embed = discord_common.cf_color_embed(
             title=title, description=msg, url=contest.url
