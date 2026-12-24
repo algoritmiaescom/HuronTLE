@@ -128,9 +128,9 @@ def is_nonstandard_contest(contest: cf.Contest) -> bool:
 
 
 def is_nonstandard_problem(problem: cf.Problem) -> bool:
-    return is_nonstandard_contest(
+    return problem.is_special() or is_nonstandard_contest(
         cf_cache.contest_cache.get_contest(problem.contestId)
-    ) or problem.matches_all_tags(['*special'])
+    )
 
 
 async def get_visited_contests(handles: list[str]) -> set[int]:

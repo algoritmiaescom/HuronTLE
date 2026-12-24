@@ -113,9 +113,14 @@ class ProblemsetCache:
 
     async def _fetch_for_contest(self, contest_id: int) -> list[cf.Problem]:
         try:
-            _, problemset, _ = await cf.contest.standings(
-                contest_id=contest_id, from_=1, count=1
-            )
+            if contest_id < cf.GYM_ID_THRESHOLD:
+                _, problemset, _ = await cf.contest.public_standings(
+                    contest_id=contest_id, include_rows=False
+                )
+            else:
+                _, problemset, _ = await cf.contest.standings(
+                    contest_id=contest_id, from_=1, count=1
+                )
         except cf.CodeforcesApiError as er:
             self.logger.warning(
                 f'Problemset fetch failed for contest {contest_id}. {er!r}'

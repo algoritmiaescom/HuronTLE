@@ -11,8 +11,13 @@ TEMP_DIR = DATA_DIR / 'temp'
 USER_DB_FILE_PATH = DB_DIR / 'user.db'
 CACHE_DB_FILE_PATH = DB_DIR / 'cache.db'
 
-_SYSTEM_FONT_DIR = Path('/usr/share/fonts/opentype/noto')
-NOTO_SANS_CJK_REGULAR_FONT_PATH = _SYSTEM_FONT_DIR / 'NotoSansCJK-Regular.ttc'
+NOTO_SANS_CJK_REGULAR_FONT_PATH = Path(
+    '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc'
+)
+if not NOTO_SANS_CJK_REGULAR_FONT_PATH.is_file():
+    NOTO_SANS_CJK_REGULAR_FONT_PATH = (
+        DATA_DIR / 'assets' / 'fonts' / 'NotoSansCJK-Regular.ttc'
+    )
 
 CONTEST_WRITERS_JSON_FILE_PATH = MISC_DIR / 'contest_writers.json'
 
@@ -23,6 +28,19 @@ ALL_DIRS = tuple(
     for attrib_name, attrib_value in list(globals().items())
     if attrib_name.endswith('DIR')
 )
+
+GITGUD_POINTS_BY_DELTA = {
+    -400: 1,
+    -300: 2,
+    -200: 3,
+    -100: 5,
+    0: 8,
+    100: 13,
+    200: 21,
+    300: 34,
+    400: 55,
+}
+
 
 ALLOW_DUEL_SELF_REGISTER = False
 

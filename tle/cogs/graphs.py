@@ -1046,8 +1046,9 @@ class Graphs(commands.Cog):
         if len(members) > 5:
             raise GraphCogError('Please specify at most 5 gudgitters.')
 
-        # shift the [-300, 300] gitgud range to center the text
-        hist_bins = list(range(-300 - 50, 300 + 50 + 1, 100))
+        scoring = constants.GITGUD_POINTS_BY_DELTA
+        # Center a bin on each gitgud delta.
+        hist_bins = list(range(min(scoring) - 50, max(scoring) + 51, 100))
         deltas = [
             [x[0] for x in await self.bot.user_db.howgud(member.id)]
             for member in members

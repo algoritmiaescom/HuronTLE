@@ -175,9 +175,22 @@ class UserDbConn:
                 "contest_id" INTEGER NOT NULL,
                 "p_index" INTEGER NOT NULL,
                 "rating_delta" INTEGER NOT NULL,
-                "status" INTEGER NOT NULL
+                "status" INTEGER NOT NULL,
+                "points_awarded" INTEGER
             )
         """)
+        await self.conn.execute('BEGIN IMMEDIATE')
+        try:
+            async with self.conn.execute('PRAGMA table_info(challenge)') as cursor:
+                columns = await cursor.fetchall()
+            if not any(column.name == 'points_awarded' for column in columns):
+                await self.conn.execute(
+                    'ALTER TABLE challenge ADD COLUMN points_awarded INTEGER'
+                )
+            await self.conn.commit()
+        except BaseException:
+            await self.conn.rollback()
+            raise
         await self.conn.execute("""
             CREATE TABLE IF NOT EXISTS "user_challenge" (
                 "user_id" TEXT,
@@ -241,6 +254,14 @@ class UserDbConn:
             CREATE TABLE IF NOT EXISTS rated_vc_settings (
                 guild_id TEXT PRIMARY KEY,
                 channel_id TEXT
+            )
+        """)
+
+        await self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS rated_vc_result (
+                vc_id INTEGER PRIMARY KEY,
+                payload TEXT NOT NULL,
+                message_id TEXT
             )
         """)
 
@@ -484,7 +505,8 @@ class UserDbConn:
                 contest_id,
                 p_index,
                 rating_delta,
-                status
+                status,
+                points_awarded
             FROM challenge
             WHERE user_id = ? AND status != ?
             ORDER BY issue_time DESC
@@ -493,10 +515,10 @@ class UserDbConn:
         return await cursor.fetchall()
 
     async def complete_challenge(
-        self, user_id: int, challenge_id: int, finish_time: float, delta: int
+        self, user_id: int, challenge_id: int, finish_time: float, points: int
     ) -> int:
         query1 = """
-            UPDATE challenge SET finish_time = ?, status = ?
+            UPDATE challenge SET finish_time = ?, status = ?, points_awarded = ?
             WHERE id = ? AND status = ?
         """
         query2 = """
@@ -506,12 +528,12 @@ class UserDbConn:
             WHERE user_id = ? AND active_challenge_id = ?
         """
         cursor = await self.conn.execute(
-            query1, (finish_time, Gitgud.GOTGUD, challenge_id, Gitgud.GITGUD)
+            query1, (finish_time, Gitgud.GOTGUD, points, challenge_id, Gitgud.GITGUD)
         )
         if cursor.rowcount != 1:
             await self.conn.rollback()
             return 0
-        cursor = await self.conn.execute(query2, (delta, user_id, challenge_id))
+        cursor = await self.conn.execute(query2, (points, user_id, challenge_id))
         if cursor.rowcount != 1:
             await self.conn.rollback()
             return 0
@@ -1248,6 +1270,30 @@ class UserDbConn:
             await self.conn.execute(query, (vc_id, user_id))
         await self.conn.commit()
         return vc_id
+
+    async def has_rated_vc_result(self, vc_id: int) -> bool:
+        row = await self._fetchone(
+            "SELECT 1 FROM rated_vc_result WHERE vc_id = ? AND json_extract(payload, '$.applied') = 1",
+            params=(vc_id,),
+        )
+        return row is not None
+
+    async def unpublished_rated_vc_results(self) -> list[Any]:
+        return await self._fetchall("""
+            SELECT result.vc_id, vc.guild_id, result.payload
+            FROM rated_vc_result result
+            JOIN rated_vcs vc ON vc.id = result.vc_id
+            WHERE result.message_id IS NULL
+              AND (vc.status = ? OR json_extract(result.payload, '$.applied') = 1)
+            ORDER BY vc.finish_time DESC
+        """, params=(RatedVC.ONGOING,))
+
+    async def mark_rated_vc_result_published(self, vc_id: int, message_id: int) -> None:
+        await self.conn.execute(
+            'UPDATE rated_vc_result SET message_id = ? WHERE vc_id = ?',
+            (message_id, vc_id),
+        )
+        await self.conn.commit()
 
     async def get_rated_vc(self, vc_id: int) -> Any:
         query = 'SELECT * FROM rated_vcs WHERE id = ? '

@@ -4,6 +4,7 @@ import sys
 import textwrap
 import time
 
+import discord
 from discord.ext import commands
 
 from tle import constants
@@ -47,6 +48,22 @@ class Meta(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self.start_time = time.time()
+
+    @commands.command(
+        brief='Create invites that last 7 days for server',
+        usage='<text_channel> [number_of_invitations]',
+    )
+    @commands.has_role(constants.TLE_ADMIN)
+    async def invitations(
+        self, ctx: commands.Context, channel: discord.TextChannel, number: int = 1
+    ) -> None:
+        invitations = []
+        for _ in range(number):
+            invitation = await channel.create_invite(
+                max_age=604800, max_uses=1, unique=True
+            )
+            invitations.append(f'<{invitation.url}>')
+        await ctx.author.send('\n'.join(invitations))
 
     @commands.hybrid_group(brief='Bot control', fallback='show')
     async def meta(self, ctx: commands.Context) -> None:
@@ -105,6 +122,16 @@ class Meta(commands.Cog):
         ]
         await ctx.send('```' + '\n'.join(msg) + '```')
 
+
+    @meta.command(brief='Make bot leave specific guild', with_app_command=False)
+    @commands.is_owner()
+    async def leave(self, ctx: commands.Context, *, guild_name: str) -> None:
+        guild = discord.utils.get(self.bot.guilds, name=guild_name)
+        if guild is None:
+            await ctx.send("I don't recognize that guild.")
+            return
+        await guild.leave()
+        await ctx.send(f':ok_hand: Left guild: {guild.name} ({guild.id})')
 
 async def setup(bot: commands.Bot) -> None:
     await bot.add_cog(Meta(bot))

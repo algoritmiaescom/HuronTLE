@@ -3,12 +3,16 @@ import datetime as dt
 import functools
 import json
 import logging
+import sys
 import time
-from collections import defaultdict, namedtuple
+from collections import defaultdict
 from collections.abc import Callable, Sequence
+from contextlib import suppress
+from pathlib import Path
 from typing import Any
 
 import discord
+from aiocache import cached
 from discord.ext import commands
 from matplotlib import pyplot as plt
 
@@ -24,17 +28,30 @@ from tle.util import (
     ranklist as rl,
     table,
     tasks,
+    vc_rating,
 )
 from tle.util.cache import CacheError, RanklistNotMonitored
+from tle.util.db.user_db_conn import RatedVC
 
 _CONTESTS_PER_PAGE = 5
 _CONTEST_PAGINATE_WAIT_TIME = 5 * 60
 _STANDINGS_PER_PAGE = 15
+_UNOFFICIAL_LABELS = {'VIRTUAL': ' [V]', 'OUT_OF_COMPETITION': ' [OOC]'}
 _STANDINGS_PAGINATE_WAIT_TIME = 2 * 60
 _FINISHED_CONTESTS_LIMIT = 5
 _WATCHING_RATED_VC_WAIT_TIME = 5 * 60  # seconds
 _RATED_VC_EXTRA_TIME = 10 * 60  # seconds
-_MIN_RATED_CONTESTANTS_FOR_RATED_VC = 50
+
+
+@cached(ttl=5 * 60)
+async def _ranklist_submissions(contest_id: int, handle: str) -> list[dict]:
+    try:
+        return await vc_rating.get_submissions(contest_id, handle)
+    except cf.TrueApiError as error:
+        missing_handle = f'HTTP Error 400, handle: User with handle {handle} not found'
+        if error.comment.casefold() == missing_handle.casefold():
+            return []
+        raise
 
 
 class ContestCogError(commands.CommandError):
@@ -407,8 +424,8 @@ class Contests(commands.Cog):
 
         body = []
         for handle, standing in handle_standings:
-            virtual = '#' if standing.party.participantType == 'VIRTUAL' else ''
-            tokens = [standing.rank, handle + ':' + virtual, maybe_int(standing.points)]
+            label = _UNOFFICIAL_LABELS.get(standing.party.participantType, '')
+            tokens = [standing.rank or '—', handle + label + ':', maybe_int(standing.points)]
             for problem_result in standing.problemResults:
                 score = ''
                 if problem_result.points:
@@ -441,10 +458,10 @@ class Contests(commands.Cog):
 
         body = []
         for handle, standing in handle_standings:
-            virtual = '#' if standing.party.participantType == 'VIRTUAL' else ''
+            label = _UNOFFICIAL_LABELS.get(standing.party.participantType, '')
             tokens = [
-                standing.rank,
-                handle + ':' + virtual,
+                standing.rank or '—',
+                handle + label + ':',
                 int(standing.points),
                 int(standing.penalty),
             ]
@@ -550,26 +567,6 @@ class Contests(commands.Cog):
             embed.add_field(name='When', value=msg, inline=False)
         return embed
 
-    @staticmethod
-    def _make_contest_embed_for_vc_ranklist(
-        ranklist: Any,
-        vc_start_time: float | None = None,
-        vc_end_time: float | None = None,
-    ) -> discord.Embed:
-        contest = ranklist.contest
-        embed = discord_common.cf_color_embed(title=contest.name, url=contest.url)
-        embed.set_author(name='VC Standings')
-        now = time.time()
-        if vc_start_time and vc_end_time:
-            en = '\N{EN SPACE}'
-            elapsed = cf_common.pretty_time_format(now - vc_start_time, shorten=True)
-            remaining = cf_common.pretty_time_format(
-                max(0, vc_end_time - now), shorten=True
-            )
-            msg = f'{elapsed} elapsed{en}|{en}{remaining} remaining'
-            embed.add_field(name='Tick tock', value=msg, inline=False)
-        return embed
-
     @commands.command(brief='Show ranklist for given handles and/or server members')
     async def ranklist(
         self, ctx: commands.Context, contest_id: int, *args: str
@@ -585,49 +582,174 @@ class Contests(commands.Cog):
         )
         contest = self.bot.cf_cache.contest_cache.get_contest(contest_id)
         wait_msg = await ctx.channel.send('Generating ranklist, please wait...')
-        ranklist = None
         try:
-            ranklist = self.bot.cf_cache.ranklist_cache.get_ranklist(
-                contest, show_official
-            )
-        except RanklistNotMonitored:
-            if contest.phase == 'BEFORE':
-                raise ContestCogError(
-                    f'Contest `{contest.id} | {contest.name}` has not started'
+            try:
+                ranklist = self.bot.cf_cache.ranklist_cache.get_ranklist(
+                    contest, show_official
                 )
-            ranklist = await self.bot.cf_cache.ranklist_cache.generate_ranklist(
-                contest.id, fetch_changes=True, show_unofficial=not show_official
-            )
+            except RanklistNotMonitored:
+                if contest.phase == 'BEFORE':
+                    raise ContestCogError(
+                        f'Contest `{contest.id} | {contest.name}` has not started'
+                    )
+                ranklist = await self.bot.cf_cache.ranklist_cache.generate_ranklist(
+                    contest.id, fetch_changes=True, show_unofficial=not show_official
+                )
+        finally:
+            with suppress(discord.HTTPException):
+                await wait_msg.delete()
 
-        await wait_msg.delete()
         await ctx.channel.send(embed=self._make_contest_embed_for_ranklist(ranklist))
-        await self._show_ranklist(
-            channel=ctx.channel,
-            contest_id=contest_id,
-            handles=handles,
-            ranklist=ranklist,
-            ctx=ctx,
+        if show_official or contest_id >= cf.GYM_ID_THRESHOLD:
+            await self._show_ranklist(ctx.channel, contest_id, handles, ranklist, ctx=ctx)
+            return
+
+        await self._show_public_ranklist(ctx, handles, ranklist)
+
+    async def _show_public_ranklist(
+        self, ctx: commands.Context, handles: list[str], ranklist: rl.Ranklist
+    ) -> None:
+        contest_id = ranklist.contest.id
+        official = self._ranklist_pages(contest_id, handles, ranklist)
+        content, embed = official[0] if official else ('Generating ranklist, please wait...', None)
+        initial_view = None
+        if len(official) > 1:
+            initial_view = paginator.PaginatorView(official, timeout=_STANDINGS_PAGINATE_WAIT_TIME)
+            message = await ctx.send(content, embed=embed, view=initial_view)
+            initial_view.message = message
+        else:
+            message = await ctx.send(content, embed=embed)
+
+        unofficial, unavailable = await self._public_unofficial_standings(
+            ranklist.contest, ranklist.problems, handles
         )
+        pages = (
+            official if unavailable or not unofficial
+            else self._ranklist_pages(contest_id, handles, ranklist, unofficial=unofficial)
+        )
+        if official and pages == official:
+            return
+        if initial_view is not None:
+            initial_view.stop()
+        with suppress(discord.NotFound):
+            if not pages:
+                await message.edit(content='No standings available for the requested handles.')
+                return
+            content, embed = pages[0]
+            if len(pages) == 1:
+                await message.edit(content=content, embed=embed)
+            else:
+                view = paginator.PaginatorView(pages, timeout=_STANDINGS_PAGINATE_WAIT_TIME)
+                view.message = message
+                await message.edit(content=content, embed=embed, view=view)
+
+    async def _public_unofficial_standings(
+        self, contest: cf.Contest, problems: list[cf.Problem], handles: list[str],
+    ) -> tuple[list[tuple[str, cf.RanklistRow]], int]:
+        async def fetch(handle: str):
+            for attempt in range(2):
+                try:
+                    return await asyncio.wait_for(
+                        _ranklist_submissions(contest.id, handle.casefold()), timeout=25
+                    )
+                except (cf.CodeforcesApiError, TimeoutError) as error:
+                    if attempt == 1:
+                        self.logger.info('Unofficial standings unavailable for %s: %s', handle, error)
+            return None
+
+        base_points = {problem.index: problem.points for problem in problems}
+        empty = cf.ProblemResult(0, None, 0, 'FINAL', None)
+        rows = []
+        unavailable = 0
+        for chunk in paginator.chunkify(list({h.casefold(): h for h in handles}.values()), 5):
+            submissions = await asyncio.gather(*(fetch(handle) for handle in chunk))
+            for handle, entries in zip(chunk, submissions, strict=True):
+                if entries is None:
+                    unavailable += 1
+                    continue
+                sessions = defaultdict(list)
+                for sub in entries:
+                    party = sub['author']
+                    mode = party['participantType']
+                    elapsed = sub['relativeTimeSeconds']
+                    if mode not in _UNOFFICIAL_LABELS or elapsed < 0:
+                        continue
+                    if contest.durationSeconds is not None and elapsed > contest.durationSeconds:
+                        continue
+                    start = party.get('startTimeSeconds')
+                    if start is None:
+                        start = sub['creationTimeSeconds'] - elapsed
+                    sessions[mode, start].append(sub)
+
+                for mode in _UNOFFICIAL_LABELS:
+                    latest = max((start for kind, start in sessions if kind == mode), default=None)
+                    if latest is None:
+                        continue
+                    ordered = sorted(
+                        sessions[mode, latest], key=lambda sub: (sub['creationTimeSeconds'], sub['id'])
+                    )
+                    results = vc_rating.problem_results_for(ordered, contest.type, base_points)
+                    results = [results.get(index, empty) for index in base_points]
+                    party = cf.Party(
+                        contest.id, [cf.Member(handle)], mode, None, None, False, None, latest
+                    )
+                    rows.append((handle, cf.RanklistRow(
+                        party,
+                        0,
+                        sum(result.points for result in results),
+                        sum(result.penalty or 0 for result in results),
+                        results,
+                    )))
+        return rows, unavailable
 
     async def _show_ranklist(
         self,
         channel: discord.TextChannel,
         contest_id: int,
         handles: list[str],
-        ranklist: Any,
+        ranklist: rl.Ranklist,
         vc: bool = False,
         delete_after: float | None = None,
         ctx: commands.Context | None = None,
+        *,
+        unofficial: Sequence[tuple[str, cf.RanklistRow]] = (),
     ) -> None:
-        contest = self.bot.cf_cache.contest_cache.get_contest(contest_id)
-        if ranklist is None:
-            raise ContestCogError('No ranklist to show')
+        pages = self._ranklist_pages(contest_id, handles, ranklist, vc=vc, unofficial=unofficial)
+        if pages:
+            await paginator.paginate(
+                channel,
+                pages,
+                wait_time=_STANDINGS_PAGINATE_WAIT_TIME,
+                delete_after=delete_after,
+                ctx=ctx,
+            )
+            return
+        error = f'None of the handles are present in the ranklist of `{ranklist.contest.name}`'
+        if not vc:
+            raise ContestCogError(error)
+        await channel.send(embed=discord_common.embed_alert(error), delete_after=delete_after)
 
+    def _ranklist_pages(
+        self,
+        contest_id: int,
+        handles: list[str],
+        ranklist: rl.Ranklist,
+        *,
+        vc: bool = False,
+        unofficial: Sequence[tuple[str, cf.RanklistRow]] = (),
+    ) -> list[paginator.Page]:
+        contest = ranklist.contest
         handle_standings = []
-        for handle in handles:
+        rating_only = []
+        public_ranklist = not vc and contest_id < cf.GYM_ID_THRESHOLD
+        for handle in {h.casefold(): h for h in handles}.values():
             try:
                 standing = ranklist.get_standing_row(handle)
             except rl.HandleNotPresentError:
+                if public_ranklist:
+                    change = ranklist.rating_changes_by_handle.get(handle.casefold())
+                    if change is not None:
+                        rating_only.append(change)
                 continue
 
             # Database has correct handle ignoring case, update to it
@@ -636,38 +758,48 @@ class Contests(commands.Cog):
                 continue
             handle_standings.append((handle, standing))
 
-        if not handle_standings:
-            error = (
-                f'None of the handles are present in the ranklist of `{contest.name}`'
+        handle_standings.extend(unofficial)
+        if unofficial:
+            handle_standings.sort(
+                key=lambda data: (-data[1].points, data[1].penalty, data[1].rank or float('inf'))
             )
-            if vc:
-                await channel.send(
-                    embed=discord_common.embed_alert(error), delete_after=delete_after
-                )
-                return
-            raise ContestCogError(error)
-
-        handle_standings.sort(key=lambda data: data[1].rank)
-        deltas = None
-        if ranklist.is_rated:
-            deltas = [
-                ranklist.get_delta(handle) for handle, standing in handle_standings
+        else:
+            handle_standings.sort(key=lambda data: data[1].rank)
+        deltas = (
+            [
+                ranklist.get_delta(handle) if row.party.participantType == 'CONTESTANT' else None
+                for handle, row in handle_standings
             ]
-
-        problem_indices = [problem.index for problem in ranklist.problems]
+            if ranklist.is_rated
+            else None
+        )
         pages = self._make_standings_pages(
-            contest, problem_indices, handle_standings, deltas
+            contest,
+            [problem.index for problem in ranklist.problems],
+            handle_standings,
+            deltas,
         )
-        await paginator.paginate(
-            channel,
-            pages,
-            wait_time=_STANDINGS_PAGINATE_WAIT_TIME,
-            delete_after=delete_after,
-            ctx=ctx,
-        )
+        if rating_only:
+            lines = [
+                f'{change.rank}. **{discord.utils.escape_markdown(change.handle)}** '
+                f'· Δ {change.newRating - change.oldRating:+d}'
+                for change in sorted(rating_only, key=lambda change: change.rank)
+            ]
+            pages.extend(
+                (
+                    None,
+                    discord_common.cf_color_embed(
+                        title='Published rating changes',
+                        description='Problem scores unavailable.\n\n' + '\n'.join(chunk),
+                    ),
+                )
+                for chunk in paginator.chunkify(lines, _STANDINGS_PER_PAGE)
+            )
+        return pages
 
     @commands.command(
-        brief='Start a rated vc.', usage='<contest_id> <@user1 @user2 ...>'
+        brief='Start a rated vc.', usage='<contest_id> <@user1 @user2 ...>',
+        aliases=['vcrated'],
     )
     async def ratedvc(
         self, ctx: commands.Context, contest_id: int, *members: discord.Member
@@ -677,18 +809,12 @@ class Contests(commands.Cog):
             raise ContestCogError('You must use this command in ratedvc channel.')
         if not members:
             raise ContestCogError('Missing members')
-        contest = self.bot.cf_cache.contest_cache.get_contest(contest_id)
+        members = tuple(dict.fromkeys(members))
         try:
-            (await cf.contest.ratingChanges(contest_id=contest_id))[
-                _MIN_RATED_CONTESTANTS_FOR_RATED_VC - 1
-            ]
-        except (cf.RatingChangesUnavailableError, IndexError):
-            error = (
-                f'`{contest.name}` was not rated for at least'
-                f' {_MIN_RATED_CONTESTANTS_FOR_RATED_VC}'
-                ' contestants or the ratings changes are not published yet.'
-            )
-            raise ContestCogError(error)
+            contest = await vc_rating.get_contest(contest_id)
+        except (cf.CodeforcesApiError, vc_rating.VirtualRatingError) as error:
+            raise ContestCogError(f'Cannot start this virtual: {error}') from error
+        assert contest.durationSeconds is not None
 
         ongoing_vc_member_ids = await self._get_ongoing_vc_participants()
         this_vc_member_ids = {str(member.id) for member in members}
@@ -704,12 +830,15 @@ class Contests(commands.Cog):
             raise ContestCogError(error)
 
         handles = await cf_common.members_to_handles(members, ctx.guild.id)
-        visited_contests = await cf_common.get_visited_contests(handles)
-        if contest_id in visited_contests:
-            raise ContestCogError(
-                f'Some of the handles: {", ".join(handles)}'
-                ' have submissions in the contest'
-            )
+        for handle in handles:
+            try:
+                submissions = await vc_rating.get_submissions(contest_id, handle)
+            except cf.CodeforcesApiError as error:
+                raise ContestCogError(
+                    f'Cannot verify Codeforces submissions for {handle} in this contest.'
+                ) from error
+            if any(sub.get('verdict') != 'COMPILATION_ERROR' for sub in submissions):
+                raise ContestCogError(f'{handle} already has submissions in this contest.')
         start_time = time.time()
         finish_time = start_time + contest.durationSeconds + _RATED_VC_EXTRA_TIME
         await self.bot.user_db.create_rated_vc(
@@ -732,152 +861,159 @@ class Contests(commands.Cog):
             f'You have {int(finish_time - start_time) // 60}'
             ' minutes to complete the vc!'
         )
-        embed.set_footer(text='GL & HF')
+        embed.set_footer(text='Local Elo results will be posted after the contest.')
         await ctx.send(embed=embed)
 
-    async def _make_vc_rating_changes_embed(
-        self, guild: discord.Guild, contest_id: int, change_by_handle: dict[str, Any]
-    ) -> discord.Embed:
-        """Make an embed containing a list of rank changes and rating changes for ratedvc participants."""  # noqa: E501
-        contest = self.bot.cf_cache.contest_cache.get_contest(contest_id)
-        user_id_handle_pairs = await self.bot.user_db.get_handles_for_guild(guild.id)
-        member_handle_pairs = [
-            (guild.get_member(int(user_id)), handle)
-            for user_id, handle in user_id_handle_pairs
-        ]
-        member_change_pairs = [
-            (member, change_by_handle[handle])
-            for member, handle in member_handle_pairs
-            if member is not None and handle in change_by_handle
-        ]
-
-        member_change_pairs.sort(key=lambda pair: pair[1].newRating, reverse=True)
-        rank_to_role = {role.name: role for role in guild.roles}
-
-        def rating_to_displayable_rank(rating: int) -> str:
-            rank = cf.rating2rank(rating).title
-            role = rank_to_role.get(rank)
-            return role.mention if role else rank
-
-        rank_changes_str = []
-        for member, change in member_change_pairs:
-            if len(await self.bot.user_db.get_vc_rating_history(member.id)) == 1:
-                # If this is the user's first rated contest.
-                old_role = 'Unrated'
-            else:
-                old_role = rating_to_displayable_rank(change.oldRating)
-            new_role = rating_to_displayable_rank(change.newRating)
-            if new_role != old_role:
-                rank_change_str = f'{member.mention} [{discord.utils.escape_markdown(change.handle)}]({cf.PROFILE_BASE_URL}{change.handle}): {old_role} \N{LONG RIGHTWARDS ARROW} {new_role}'  # noqa: E501
-                rank_changes_str.append(rank_change_str)
-
-        member_change_pairs.sort(
-            key=lambda pair: pair[1].newRating - pair[1].oldRating, reverse=True
-        )
-        rating_changes_str = []
-        for member, change in member_change_pairs:
-            delta = change.newRating - change.oldRating
-            rating_change_str = f'{member.mention} [{discord.utils.escape_markdown(change.handle)}]({cf.PROFILE_BASE_URL}{change.handle}): {change.oldRating} \N{HORIZONTAL BAR} **{delta:+}** \N{LONG RIGHTWARDS ARROW} {change.newRating}'  # noqa: E501
-            rating_changes_str.append(rating_change_str)
-
-        desc = '\n'.join(rank_changes_str) or 'No rank changes'
-        embed = discord_common.cf_color_embed(
-            title=contest.name, url=contest.url, description=desc
-        )
-        embed.set_author(name='VC Results')
-        embed.add_field(
-            name='Rating Changes',
-            value='\n'.join(rating_changes_str) or 'No rating changes',
-            inline=False,
-        )
-        return embed
-
-    async def _watch_rated_vc(self, vc_id: int) -> None:
-        vc = await self.bot.user_db.get_rated_vc(vc_id)
-        channel_id = await self.bot.user_db.get_rated_vc_channel(vc.guild_id)
-        if channel_id is None:
-            raise ContestCogError('No Rated VC channel')
-        channel = self.bot.get_channel(int(channel_id))
-        member_ids = await self.bot.user_db.get_rated_vc_user_ids(vc_id)
-        handles = [
-            await self.bot.user_db.get_handle(member_id, channel.guild.id)
-            for member_id in member_ids
-        ]
-        handle_to_member_id = {
-            handle: member_id
-            for handle, member_id in zip(handles, member_ids, strict=False)
-        }
-        now = time.time()
-        ranklist = await self.bot.cf_cache.ranklist_cache.generate_vc_ranklist(
-            vc.contest_id, handle_to_member_id
-        )
-
-        async def has_running_subs(handle: str) -> list[Any]:
-            return [
-                sub
-                for sub in await cf.user.status(handle=handle)
-                if sub.verdict == 'TESTING'
-                and sub.problem.contestId == vc.contest_id
-                and sub.relativeTimeSeconds <= vc.finish_time - vc.start_time
-            ]
-
-        running_subs_flag = any([await has_running_subs(handle) for handle in handles])
-        if running_subs_flag:
-            msg = 'Some submissions are still being judged'
-            await channel.send(
-                embed=discord_common.embed_alert(msg),
-                delete_after=_WATCHING_RATED_VC_WAIT_TIME,
-            )
-        if now < vc.finish_time or running_subs_flag:
-            # Display current standings
-            await channel.send(
-                embed=self._make_contest_embed_for_vc_ranklist(
-                    ranklist, vc.start_time, vc.finish_time
-                ),
-                delete_after=_WATCHING_RATED_VC_WAIT_TIME,
-            )
-            await self._show_ranklist(
-                channel,
-                vc.contest_id,
-                handles,
-                ranklist=ranklist,
-                vc=True,
-                delete_after=_WATCHING_RATED_VC_WAIT_TIME,
-            )
+    @commands.command(brief='Recover a rated virtual', usage='[vc_id]')
+    @commands.guild_only()
+    @commands.has_any_role(constants.TLE_ADMIN, constants.TLE_MODERATOR)
+    @commands.max_concurrency(1, per=commands.BucketType.guild)
+    async def vcrecover(self, ctx: commands.Context, vc_id: int | None = None) -> None:
+        """List pending rated virtuals or calculate their local Elo results."""
+        if vc_id is None:
+            pending = []
+            for candidate_id in await self.bot.user_db.get_ongoing_rated_vc_ids():
+                vc = await self.bot.user_db.get_rated_vc(candidate_id)
+                if (
+                    str(vc.guild_id) == str(ctx.guild.id)
+                    and await self.bot.user_db.get_rated_vc_user_ids(candidate_id)
+                ):
+                    pending.append(
+                        f'`{candidate_id}` · Contest {vc.contest_id} · ends '
+                        f'<t:{int(vc.finish_time)}:R>'
+                    )
+            if not pending:
+                await ctx.send('There are no pending rated virtuals on this server.')
+                return
+            await self._send_vc_recovery_pages(ctx, 'Pending rated virtuals', pending)
             return
-        rating_change_by_handle = {}
-        RatingChange = namedtuple('RatingChange', 'handle oldRating newRating')
-        for handle, member_id in zip(handles, member_ids, strict=False):
-            delta = ranklist.delta_by_handle.get(handle)
-            if delta is None:  # The user did not participate.
-                await self.bot.user_db.remove_last_ratedvc_participation(member_id)
-                continue
-            old_rating = await self.bot.user_db.get_vc_rating(member_id)
-            new_rating = old_rating + delta
-            rating_change_by_handle[handle] = RatingChange(
-                handle=handle, oldRating=old_rating, newRating=new_rating
-            )
-            await self.bot.user_db.update_vc_rating(vc_id, member_id, new_rating)
-        await self.bot.user_db.finish_rated_vc(vc_id)
-        await channel.send(
-            embed=await self._make_vc_rating_changes_embed(
-                channel.guild, vc.contest_id, rating_change_by_handle
-            )
+
+        vc = await self.bot.user_db.get_rated_vc(vc_id)
+        if vc is None or str(vc.guild_id) != str(ctx.guild.id) or vc.status != RatedVC.ONGOING:
+            raise ContestCogError('No pending virtual with that ID on this server.')
+        if time.time() < vc.finish_time:
+            raise ContestCogError('Wait until the virtual contest has ended.')
+
+        async with ctx.typing():
+            report = await self._recover_public_vc(vc_id, ctx.guild.id)
+        title, lines = self._vc_recovery_message(report)
+        await self._send_vc_recovery_pages(ctx, title, lines)
+
+    async def _recover_public_vc(
+        self, vc_id: int, guild_id: int | str, *, publish: bool = False
+    ) -> dict:
+        script = Path.home() / 'tle-deploy' / 'tools' / 'recover_rated_vc.py'
+        if not script.is_file():
+            raise ContestCogError('The rated virtual recovery tool is unavailable.')
+        options = ['recover', str(vc_id), '--guild-id', str(guild_id)]
+        if publish:
+            options.append('--publish')
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            str(script),
+            *options,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
         )
-        await self._show_ranklist(
-            channel, vc.contest_id, handles, ranklist=ranklist, vc=True
-        )
+        stdout, stderr = await process.communicate()
+        if process.returncode != 0:
+            self.logger.error(
+                'Rated VC recovery failed for %s: %s',
+                vc_id,
+                stderr.decode(errors='replace').strip(),
+            )
+            raise ContestCogError('Recovery could not complete. Check the bot logs.')
+        try:
+            report = json.loads(stdout)
+        except ValueError as error:
+            raise ContestCogError('The recovery tool returned an invalid report.') from error
+        if 'error' in report:
+            raise ContestCogError(report['error'])
+        return report
+
+    @staticmethod
+    def _vc_recovery_message(report: dict) -> tuple[str, list[str]]:
+        applied = report['applied']
+        lines = []
+        for entry in report['participants']:
+            handle = discord.utils.escape_markdown(entry['handle'])
+            old = entry['old_rating']
+            if applied:
+                delta = entry['delta']
+                result = f'{old} → **{old + delta}** ({delta:+d})'
+            else:
+                result = f'Δ {entry["min_delta"]:+d} to {entry["max_delta"]:+d}'
+            lines.append(f'{handle} · {result}')
+        if report.get('method') == 'local_elo':
+            title = 'VC results · local Elo'
+            if not lines:
+                lines.append('No virtual submissions were recorded during this session.')
+            absent = report.get('absent', [])
+            if lines and absent and report['participants']:
+                lines.append('No submissions: ' + ', '.join(discord.utils.escape_markdown(h) for h in absent))
+            return f'{title} · Contest {report["contest_id"]}', lines
+        title = 'Estimated VC ratings saved' if applied else 'VC estimates need review'
+        return f'{title} · Contest {report["contest_id"]}', lines
+
+    @staticmethod
+    async def _send_vc_recovery_pages(
+        ctx: commands.Context, title: str, lines: list[str]
+    ) -> None:
+        pages = [
+            (None, discord_common.cf_color_embed(title=title, description='\n'.join(chunk)))
+            for chunk in paginator.chunkify(lines, _STANDINGS_PER_PAGE)
+        ]
+        await paginator.paginate(ctx.channel, pages, wait_time=5 * 60, ctx=ctx)
 
     @tasks.task_spec(
         name='WatchRatedVCs',
         waiter=tasks.Waiter.fixed_delay(_WATCHING_RATED_VC_WAIT_TIME),
     )
     async def _watch_rated_vcs_task(self, _: Any) -> None:
-        ongoing_rated_vcs = await self.bot.user_db.get_ongoing_rated_vc_ids()
-        if ongoing_rated_vcs is None:
-            return
-        for rated_vc_id in ongoing_rated_vcs:
-            await self._watch_rated_vc(rated_vc_id)
+        await self.bot.wait_until_ready()
+        # Publish completed results first, even if another contest has an API error.
+        await self._publish_rated_vc_results()
+        for vc_id in await self.bot.user_db.get_ongoing_rated_vc_ids():
+            try:
+                vc = await self.bot.user_db.get_rated_vc(vc_id)
+                if (
+                    time.time() >= vc.finish_time
+                    and not await self.bot.user_db.has_rated_vc_result(vc_id)
+                    and await self.bot.user_db.get_rated_vc_user_ids(vc_id)
+                ):
+                    await self._recover_public_vc(vc_id, vc.guild_id, publish=True)
+            except (cf.CodeforcesApiError, ContestCogError, discord.HTTPException, OSError) as error:
+                self.logger.warning('Could not process rated virtual %s: %s', vc_id, error)
+        await self._publish_rated_vc_results()
+
+    async def _publish_rated_vc_results(self) -> None:
+        for vc_id, guild_id, payload in await self.bot.user_db.unpublished_rated_vc_results():
+            channel_id = await self.bot.user_db.get_rated_vc_channel(guild_id)
+            channel = self.bot.get_channel(channel_id) if channel_id is not None else None
+            if channel is None:
+                self.logger.warning('Cannot find channel for rated virtual %s', vc_id)
+                continue
+
+            report = json.loads(payload)
+            title, lines = self._vc_recovery_message(report)
+            nonce = f'tle-vc-{vc_id}-{int(report["applied"])}'
+            pages = [
+                (None, discord_common.cf_color_embed(
+                    title=title, description='\n'.join(chunk)
+                ))
+                for chunk in paginator.chunkify(lines, _STANDINGS_PER_PAGE)
+            ]
+            try:
+                if len(pages) == 1:
+                    message = await channel.send(embed=pages[0][1], nonce=nonce)
+                else:
+                    view = paginator.PaginatorView(pages, timeout=5 * 60)
+                    message = await channel.send(embed=pages[0][1], view=view, nonce=nonce)
+                    view.message = message
+            except discord.HTTPException as error:
+                self.logger.warning('Could not announce rated virtual %s: %s', vc_id, error)
+                continue
+            await self.bot.user_db.mark_rated_vc_result_published(vc_id, message.id)
 
     @commands.hybrid_command(
         brief='Unregister this user from an ongoing ratedvc', usage='@user'

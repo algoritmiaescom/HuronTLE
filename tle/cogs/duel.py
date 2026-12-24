@@ -23,6 +23,7 @@ from tle.util.db.user_db_conn import Duel, DuelType, Winner
 _DUEL_INVALIDATE_TIME = 2 * 60
 _DUEL_EXPIRY_TIME = 5 * 60
 _DUEL_RATING_DELTA = -400
+_DUEL_DEFAULT_MIN_RATING = 800
 _DUEL_NO_DRAW_TIME = 10 * 60
 _ELO_CONSTANT = 60
 
@@ -290,11 +291,13 @@ class Dueling(commands.Cog):
     async def challenge(
         self, ctx: commands.Context, opponent: discord.Member, *args: str
     ) -> None:
-        """Challenge another server member to a duel. Problem difficulty will
-        be the lesser of duelist ratings minus 400. You can alternatively
-        specify a different rating. The duel will be unrated if specified
-        rating is above the default value or tags are used to choose a problem.
-        The challenge expires if ignored for 5 minutes.
+        """Challenge another server member to a rated duel.
+
+        The default difficulty is the lower Codeforces rating rounded to
+        the nearest hundred, minus 400, with a minimum of 800. You can choose
+        a different difficulty or filter by tags and the duel still counts
+        toward duel ratings. If necessary, TLE looks for an easier problem.
+        The challenge expires after 5 minutes.
         """
         challenger_id = ctx.author.id
         challengee_id = opponent.id
@@ -324,13 +327,15 @@ class Dueling(commands.Cog):
 
         tags = cf_common.parse_tags(args, prefix='+')
         bantags = cf_common.parse_tags(args, prefix='~')
-        rating = cf_common.parse_rating(args)
-        users = [await self.bot.user_db.fetch_cf_user(handle) for handle in handles]
-        lowest_rating = min(user.rating or 0 for user in users)
-        suggested_rating = max(round(lowest_rating, -2) + _DUEL_RATING_DELTA, 500)
-        rating = round(rating, -2) if rating else suggested_rating
-        unofficial = rating > suggested_rating or tags or bantags
-        dtype = DuelType.UNOFFICIAL if unofficial else DuelType.OFFICIAL
+        requested_rating = cf_common.parse_rating(args)
+        if requested_rating is None:
+            users = [await self.bot.user_db.fetch_cf_user(handle) for handle in handles]
+            lowest_rating = min(user.rating or 0 for user in users)
+            minimum_rating = _DUEL_DEFAULT_MIN_RATING
+            rating = max(round(lowest_rating, -2) + _DUEL_RATING_DELTA, minimum_rating)
+        else:
+            rating = round(requested_rating, -2)
+            minimum_rating = min(rating, 500)
 
         solved = {
             sub.problem.name
@@ -360,14 +365,22 @@ class Dueling(commands.Cog):
                 and not prob.matches_any_tag(bantags)
             ]
 
-        for problems in map(get_problems, range(rating, 400, -100)):
+        available_ratings = {
+            problem.rating
+            for problem in self.bot.cf_cache.problem_cache.problems
+            if problem.rating is not None
+            and minimum_rating <= problem.rating <= rating
+            and problem.rating % 100 == 0
+        }
+        problems = []
+        for problem_rating in sorted(available_ratings, reverse=True):
+            problems = get_problems(problem_rating)
             if problems:
                 break
 
-        rstr = f'{rating} rated ' if rating else ''
         if not problems:
             raise DuelCogError(
-                f'No unsolved {rstr} problems left for'
+                f'No eligible problems found with a rating of {rating} or lower for'
                 f' {ctx.author.mention} vs {opponent.mention}.'
             )
 
@@ -384,10 +397,9 @@ class Dueling(commands.Cog):
 
         issue_time = datetime.datetime.now().timestamp()
         duelid = await self.bot.user_db.create_duel(
-            challenger_id, challengee_id, issue_time, problem, dtype
+            challenger_id, challengee_id, issue_time, problem, DuelType.OFFICIAL
         )
 
-        ostr = 'an **unofficial**' if unofficial else 'a'
         view = DuelChallengeView(
             self.bot,
             duelid,
@@ -398,7 +410,7 @@ class Dueling(commands.Cog):
         )
         view.message = await ctx.send(
             f'{ctx.author.mention} is challenging'
-            f' {opponent.mention} to {ostr} {rstr}duel!\n\u200b',
+            f' {opponent.mention} to a rated duel (difficulty {problem.rating})!\n\u200b',
             view=view,
         )
 

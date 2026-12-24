@@ -3,10 +3,12 @@
 import datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import discord
 import pytest
 
 from tle.cogs.codeforces import Codeforces, CodeforcesCogError
 from tle.util.codeforces_api import Contest, Member, Party, Problem, Submission, User
+from tle.util.db.user_db_conn import Gitgud
 
 pytestmark = pytest.mark.integration
 
@@ -130,12 +132,12 @@ class TestValidateGitgudStatus:
     async def test_delta_too_large(self, cog_env):
         cog, ctx, _, _ = cog_env
         with pytest.raises(CodeforcesCogError, match='Delta must range'):
-            await cog._validate_gitgud_status(ctx, delta=400)
+            await cog._validate_gitgud_status(ctx, delta=500)
 
     async def test_delta_too_negative(self, cog_env):
         cog, ctx, _, _ = cog_env
         with pytest.raises(CodeforcesCogError, match='Delta must range'):
-            await cog._validate_gitgud_status(ctx, delta=-400)
+            await cog._validate_gitgud_status(ctx, delta=-500)
 
     async def test_active_challenge_raises(self, cog_env):
         cog, ctx, bot, problems = cog_env
@@ -166,11 +168,239 @@ class TestGitgud:
         ctx.send.assert_awaited_once()
         call_args = ctx.send.call_args
         assert 'tourist' in call_args.args[0]
-        assert call_args.kwargs['embed'] is not None
+        assert not call_args.kwargs['embed'].fields
 
         # Should have stored challenge in DB
         active = await bot.user_db.check_challenge(12345)
         assert active is not None
+
+
+@pytest.mark.parametrize('problem_count', [7, 21])
+async def test_upsolve_pages_and_selection(cog_env, problem_count):
+    cog, ctx, bot, _ = cog_env
+    problems = [
+        _make_problem(index=str(i), name=f'Problem {i}', rating=3000)
+        for i in range(1, problem_count + 1)
+    ]
+    bot.cf_cache.problem_cache.problems = [
+        _make_problem(name='April Fools', rating=3000, tags=['*special problem']),
+        *problems,
+    ]
+    attempted = _make_submission(problems[0], verdict='WRONG_ANSWER')
+    attempted = attempted._replace(
+        author=attempted.author._replace(participantType='VIRTUAL')
+    )
+
+    with (
+        patch(
+            'tle.util.codeforces_common.resolve_handles',
+            AsyncMock(return_value=('tourist',)),
+        ),
+        patch('tle.util.codeforces_api.user.status', AsyncMock(return_value=[attempted])),
+    ):
+        await Codeforces.upsolve.callback(cog, ctx)
+        sent = ctx.send.await_args.kwargs
+        first_page = sent['embed']
+        assert first_page.description.startswith('1: [Problem 1]')
+        assert len(first_page.description.splitlines()) == min(problem_count, 10)
+
+        if problem_count > 10:
+            assert first_page.footer.text == 'Page 1 / 3'
+            view = sent['view']
+            interaction = MagicMock()
+            interaction.response.edit_message = AsyncMock()
+            await view.next_button.callback(interaction)
+            second_page = interaction.response.edit_message.await_args.kwargs['embed']
+            assert second_page.description.startswith('11: [Problem 11]')
+            assert second_page.footer.text == 'Page 2 / 3'
+            await view.last_button.callback(interaction)
+            last_page = interaction.response.edit_message.await_args.kwargs['embed']
+            assert last_page.description.startswith('21: [Problem 21]')
+            assert view.next_button.disabled
+            view.stop()
+        else:
+            assert 'view' not in sent
+
+        await Codeforces.upsolve.callback(cog, ctx, str(problem_count))
+
+    active = await bot.user_db.check_challenge(ctx.author.id)
+    assert active[2] == f'Problem {problem_count}'
+
+
+@pytest.mark.parametrize('choice', [None, '1', 'random'])
+async def test_upsolve_shows_pages_with_an_active_challenge(cog_env, choice):
+    cog, ctx, bot, _ = cog_env
+    active_problem = _make_problem(name='Active problem', rating=3000)
+    await bot.user_db.new_challenge(ctx.author.id, 1000, active_problem, 0)
+    original = await bot.user_db.check_challenge(ctx.author.id)
+    problems = [
+        _make_problem(index=str(i), name=f'Candidate {i}', rating=3000)
+        for i in range(1, 12)
+    ]
+    bot.cf_cache.problem_cache.problems = problems
+    attempted = _make_submission(problems[0], verdict='WRONG_ANSWER')
+
+    with (
+        patch(
+            'tle.util.codeforces_common.resolve_handles',
+            AsyncMock(return_value=('tourist',)),
+        ),
+        patch('tle.util.codeforces_api.user.status', AsyncMock(return_value=[attempted])),
+    ):
+        await Codeforces.upsolve.callback(cog, ctx, choice)
+
+    notice, pages = ctx.send.await_args_list
+    assert 'Active problem' in notice.args[0]
+    assert pages.kwargs['embed'].footer.text == 'Page 1 / 2'
+    view = pages.kwargs['view']
+    interaction = MagicMock()
+    interaction.response.edit_message = AsyncMock()
+    await view.next_button.callback(interaction)
+    page = interaction.response.edit_message.await_args.kwargs['embed']
+    assert page.description.startswith('11: [Candidate 11]')
+    view.stop()
+    assert await bot.user_db.check_challenge(ctx.author.id) == original
+
+
+async def test_upsolve_random_uses_all_eligible_problems(cog_env):
+    cog, ctx, bot, _ = cog_env
+    eligible = [
+        _make_problem(name=f'Candidate {number}', rating=3000)
+        for number in range(1, 22)
+    ]
+    solved = _make_problem(name='Solved', rating=3000)
+    too_hard = _make_problem(name='Too hard', rating=3500)
+    other_contest = _make_problem(contestId=2, name='Other contest', rating=3000)
+    special = _make_problem(name='Special', rating=3000, tags=['*special problem'])
+    bot.cf_cache.problem_cache.problems = eligible + [solved, too_hard, other_contest, special]
+    participation = _make_submission(solved)
+    participation = participation._replace(
+        author=participation.author._replace(participantType='OUT_OF_COMPETITION')
+    )
+
+    with (
+        patch(
+            'tle.util.codeforces_common.resolve_handles',
+            AsyncMock(return_value=('tourist',)),
+        ),
+        patch(
+            'tle.util.codeforces_api.user.status',
+            AsyncMock(return_value=[participation]),
+        ),
+        patch('tle.cogs.codeforces.random.choice', return_value=eligible[-1]) as choose,
+    ):
+        await Codeforces.upsolve.callback(cog, ctx, 'RANDOM')
+
+    choose.assert_called_once_with(eligible)
+    active = await bot.user_db.check_challenge(ctx.author.id)
+    assert active[2] == eligible[-1].name
+
+
+@pytest.mark.parametrize('selected_index', [0, 2])
+async def test_gitgud_random_samples_eligible_problems_and_stores_actual_delta(cog_env, selected_index):
+    cog, ctx, bot, _ = cog_env
+    eligible = [
+        _make_problem(name='Lower bound', rating=2600),
+        _make_problem(name='At rating', rating=3000),
+        _make_problem(name='Upper bound', rating=3400),
+    ]
+    attempted = _make_problem(name='Attempted', rating=3000)
+    skipped = _make_problem(name='Skipped', rating=3000)
+    await bot.user_db.new_challenge(ctx.author.id, 1000, skipped, 0)
+    active = await bot.user_db.check_challenge(ctx.author.id)
+    await bot.user_db.skip_challenge(ctx.author.id, active[0], Gitgud.NOGUD)
+    bot.cf_cache.problem_cache.problems = eligible + [
+        attempted,
+        skipped,
+        _make_problem(name='Too easy', rating=2500),
+        _make_problem(name='Too hard', rating=3500),
+        _make_problem(name='Unrated', rating=None),
+        _make_problem(name='Special', rating=3000, tags=['*special problem']),
+        _make_problem(contestId=2, name='Writer problem', rating=3000),
+    ]
+
+    with (
+        patch(
+            'tle.util.codeforces_common.resolve_handles',
+            AsyncMock(return_value=('tourist',)),
+        ),
+        patch(
+            'tle.util.codeforces_api.user.status',
+            AsyncMock(return_value=[_make_submission(attempted, 'WRONG_ANSWER')]),
+        ),
+        patch(
+            'tle.util.codeforces_common.is_nonstandard_problem',
+            side_effect=lambda problem: problem.is_special(),
+        ),
+        patch('tle.util.codeforces_common.is_contest_writer', side_effect=lambda cid, _: cid == 2),
+        patch('tle.cogs.codeforces.random.choice', return_value=eligible[selected_index]) as choose,
+    ):
+        await Codeforces.gitgud.callback(cog, ctx, 'RANDOM')
+
+    choose.assert_called_once_with(eligible)
+    problem = eligible[selected_index]
+    active = await bot.user_db.check_challenge(ctx.author.id)
+    assert active[2] == problem.name
+    assert active[-1] == problem.rating - 3000
+    assert not ctx.send.await_args.kwargs['embed'].fields
+
+
+@pytest.mark.parametrize(('delta', 'points'), [(-400, 1), (400, 55)])
+@pytest.mark.parametrize('source', ['gitgud', 'upsolve'])
+async def test_gitgud_scoring_limits(cog_env, delta, points, source):
+    cog, ctx, bot, _ = cog_env
+    problem = _make_problem(name='Chosen problem', rating=3000 + delta)
+    earlier = _make_submission(_make_problem(name='Earlier problem'))
+    accepted = _make_submission(problem)
+    bot.cf_cache.problem_cache.problems = [problem]
+
+    with (
+        patch(
+            'tle.util.codeforces_common.resolve_handles',
+            AsyncMock(return_value=('tourist',)),
+        ),
+        patch(
+            'tle.util.codeforces_api.user.status',
+            AsyncMock(side_effect=[[earlier], [earlier, accepted]]),
+        ),
+        patch('tle.util.codeforces_common.is_nonstandard_problem', return_value=False),
+        patch('tle.util.codeforces_common.is_contest_writer', return_value=False),
+    ):
+        if source == 'gitgud':
+            await Codeforces.gitgud.callback(cog, ctx, str(delta))
+        else:
+            await Codeforces.upsolve.callback(cog, ctx, '1')
+        active = await bot.user_db.check_challenge(ctx.author.id)
+        assert active[-1] == delta
+        await Codeforces.gotgud.callback(cog, ctx)
+
+    (history,) = await bot.user_db.gitlog(ctx.author.id)
+    assert history.points_awarded == points
+    (leaderboard,) = await bot.user_db.get_gudgitters()
+    assert leaderboard.score == points
+
+
+async def test_gitlog_preserves_historical_points(cog_env):
+    cog, ctx, bot, _ = cog_env
+    ctx.author = MagicMock(spec=discord.Member)
+    ctx.author.id = 12345
+    ctx.author.display_name = 'Tourist'
+    older = _make_problem(name='Old challenge', rating=3300)
+    newer = _make_problem(name='New challenge', rating=3300)
+    bot.cf_cache.problem_cache.problem_by_name = {p.name: p for p in (older, newer)}
+    for issue, problem, score in ((1000, older, 23), (3000, newer, 34)):
+        await bot.user_db.new_challenge(ctx.author.id, issue, problem, 300)
+        active = await bot.user_db.check_challenge(ctx.author.id)
+        await bot.user_db.complete_challenge(ctx.author.id, active[0], issue + 1, score)
+    await bot.user_db.conn.execute(
+        'UPDATE challenge SET points_awarded = NULL WHERE problem_name = ?',
+        (older.name,),
+    )
+    await bot.user_db.conn.commit()
+    await Codeforces.gitlog.callback(cog, ctx)
+    new_line, old_line = ctx.send.await_args.kwargs['embed'].description.splitlines()
+    assert new_line.endswith('[+34]')
+    assert old_line.endswith('[+23]')
 
 
 # --- gimme ---
@@ -198,11 +428,15 @@ class TestGimme:
             return_value=_make_user(handle='tourist', rating=3000)
         )
 
-        # Call the underlying callback directly
-        await cog.gimme.callback(cog, ctx)
+        problems.append(
+            _make_problem(name='April Fools', rating=3000, tags=['*special problem'])
+        )
+        with patch('tle.cogs.codeforces.random.randrange', side_effect=lambda n: n - 1):
+            await cog.gimme.callback(cog, ctx)
         ctx.send.assert_awaited_once()
         call_args = ctx.send.call_args
         assert 'tourist' in call_args.args[0]
+        assert call_args.kwargs['embed'].title == 'A. Easy'
 
     @patch('tle.cogs.codeforces.cf')
     @patch('tle.cogs.codeforces.cf_common')

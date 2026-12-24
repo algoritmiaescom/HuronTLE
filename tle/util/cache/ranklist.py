@@ -97,9 +97,14 @@ class RanklistCache:
     async def _get_contest_details(
         contest_id: int, show_unofficial: bool
     ) -> tuple[cf.Contest, list[cf.Problem], list[cf.RanklistRow]]:
-        contest, problems, standings = await cf.contest.standings(
-            contest_id=contest_id, show_unofficial=show_unofficial
-        )
+        if contest_id < cf.GYM_ID_THRESHOLD:
+            contest, problems, standings = await cf.contest.public_standings(
+                contest_id=contest_id
+            )
+        else:
+            contest, problems, standings = await cf.contest.standings(
+                contest_id=contest_id, show_unofficial=show_unofficial
+            )
 
         standings = [
             row
@@ -128,6 +133,9 @@ class RanklistCache:
         ranklist = None
         if is_rated:
             ranklist = Ranklist(contest, problems, standings, now, is_rated=is_rated)
+            ranklist.rating_changes_by_handle = {
+                change.handle.casefold(): change for change in changes
+            }
             delta_by_handle = {
                 change.handle: change.newRating - change.oldRating for change in changes
             }
@@ -144,7 +152,7 @@ class RanklistCache:
         now = time.time()
 
         standings_official = None
-        if not show_unofficial:
+        if not show_unofficial or contest_id < cf.GYM_ID_THRESHOLD:
             standings_official = standings
         else:
             _, _, standings_official = await cf.contest.standings(contest_id=contest_id)
@@ -193,54 +201,6 @@ class RanklistCache:
         if not show_unofficial and 'Educational' in ranklist.contest.name:
             ranklist.remove_unofficial_contestants()
 
-        return ranklist
-
-    async def generate_vc_ranklist(
-        self, contest_id: int, handle_to_member_id: dict[str, Any]
-    ) -> Ranklist:
-        handles = list(handle_to_member_id.keys())
-        contest, problems, standings = await cf.contest.standings(
-            contest_id=contest_id, show_unofficial=True
-        )
-        standings = [
-            row
-            for row in standings
-            if row.party.participantType == 'CONTESTANT'
-            or row.party.members[0].handle in handles
-        ]
-        standings.sort(key=lambda row: row.rank)
-        standings = [row._replace(rank=i + 1) for i, row in enumerate(standings)]
-        now = time.time()
-        rating_changes = await cf.contest.ratingChanges(contest_id=contest_id)
-        current_official_rating = {
-            rating_change.handle: rating_change.oldRating
-            for rating_change in rating_changes
-        }
-
-        handles = [
-            row.party.members[0].handle
-            for row in standings
-            if row.party.members[0].handle in handles
-            and row.party.participantType == 'VIRTUAL'
-        ]
-        current_vc_rating = {
-            handle: await cf_common.user_db.get_vc_rating(
-                handle_to_member_id.get(handle)
-            )
-            for handle in handles
-        }
-        ranklist = Ranklist(contest, problems, standings, now, is_rated=True)
-        delta_by_handle: dict[str, int] = {}
-        for handle in handles:
-            mixed_ratings = current_official_rating.copy()
-            vc_rating = current_vc_rating.get(handle)
-            if vc_rating is not None:
-                mixed_ratings[handle] = vc_rating
-            ranklist.predict(mixed_ratings)
-            if ranklist.delta_by_handle is not None:
-                delta_by_handle[handle] = ranklist.delta_by_handle.get(handle, 0)
-
-        ranklist.delta_by_handle = delta_by_handle
         return ranklist
 
     async def _fetch(self, contests: list[cf.Contest]) -> dict[int, Ranklist]:

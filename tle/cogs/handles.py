@@ -34,7 +34,6 @@ from gi.repository import Pango, PangoCairo
 _HANDLES_PER_PAGE = 15
 _NAME_MAX_LEN = 20
 _PAGINATE_WAIT_TIME = 5 * 60  # 5 minutes
-_TOP_DELTAS_COUNT = 10
 _MAX_RATING_CHANGES_PER_EMBED = 15
 _UPDATE_HANDLE_STATUS_INTERVAL = 6 * 60 * 60  # 6 hours
 
@@ -770,9 +769,7 @@ class Handles(commands.Cog):
         contest: cf.Contest,
         change_by_handle: dict[str, cf.RatingChange],
     ) -> builtins.list[discord.Embed]:
-        """Make an embed containing a list of rank changes and top rating
-        increases for the members of this guild.
-        """
+        """Make embeds with rank changes and rating deltas for guild members."""
         user_id_handle_pairs = await self.bot.user_db.get_handles_for_guild(guild.id)
         member_handle_pairs = [
             (guild.get_member(user_id), handle)
@@ -824,18 +821,16 @@ class Handles(commands.Cog):
         member_change_pairs.sort(
             key=lambda pair: pair[1].newRating - pair[1].oldRating, reverse=True
         )
-        top_increases_str = []
-        for member, change in member_change_pairs[:_TOP_DELTAS_COUNT]:
+        rating_changes_str = []
+        for member, change in member_change_pairs:
             delta = change.newRating - change.oldRating
-            if delta <= 0:
-                break
-            increase_str = (
+            delta_str = f'{delta:+d}' if delta else '0'
+            rating_changes_str.append(
                 f'{member.mention}'
                 f' [{change.handle}]({cf.PROFILE_BASE_URL}{change.handle}):'
-                f' {change.oldRating} \N{HORIZONTAL BAR} **{delta:+}**'
+                f' {change.oldRating} \N{HORIZONTAL BAR} **{delta_str}**'
                 f' \N{LONG RIGHTWARDS ARROW} {change.newRating}'
             )
-            top_increases_str.append(increase_str)
 
         rank_changes_str = rank_changes_str or ['No rank changes']
 
@@ -852,12 +847,12 @@ class Handles(commands.Cog):
             embed = discord.Embed(description=desc)
             embeds.append(embed)
 
-        top_rating_increases_embed = discord.Embed(
-            description='\n'.join(top_increases_str) or 'Nobody got a positive delta :('
-        )
-        top_rating_increases_embed.set_author(name='Top rating increases')
-
-        embeds.append(top_rating_increases_embed)
+        for rating_changes_chunk in paginator.chunkify(
+            rating_changes_str, _MAX_RATING_CHANGES_PER_EMBED
+        ):
+            embed = discord.Embed(description='\n'.join(rating_changes_chunk))
+            embed.set_author(name='Rating changes')
+            embeds.append(embed)
         discord_common.set_same_cf_color(embeds)
 
         return embeds
@@ -905,11 +900,11 @@ class Handles(commands.Cog):
     )
     @commands.has_any_role(constants.TLE_ADMIN, constants.TLE_MODERATOR)
     async def publish(self, ctx: commands.Context, arg: str) -> None:
-        """This is a feature to publish a summary of rank changes and top rating
-        increases in a particular contest for members of this server. 'here' will
-        automatically publish the summary to this channel whenever rating changes on
-        Codeforces are released. 'off' will disable auto publishing. Specifying a
-        contest id will publish the summary immediately.
+        """Publish rank changes and rating deltas for this server's members.
+
+        'here' enables automatic publishing in this channel when Codeforces
+        releases ratings. 'off' disables it. A contest ID publishes its summary
+        immediately.
         """
         if arg == 'here':
             await self.bot.user_db.set_rankup_channel(ctx.guild.id, ctx.channel.id)

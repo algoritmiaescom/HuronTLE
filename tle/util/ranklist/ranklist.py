@@ -51,6 +51,7 @@ class Ranklist:
         self.fetch_time = fetch_time
         self.is_rated = is_rated
         self.delta_by_handle: dict[str, int] | None = None
+        self.rating_changes_by_handle: dict[str, cf.RatingChange] = {}
         self.deltas_status: str | None = None
         self.standing_by_id: HandleDict | None = None
         self._create_inverse_standings()

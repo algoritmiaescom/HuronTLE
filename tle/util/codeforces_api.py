@@ -216,6 +216,9 @@ class Problem(NamedTuple):
         base = CONTEST_BASE_URL if self.contestId < GYM_ID_THRESHOLD else GYM_BASE_URL
         return f'{base}{self.contestId}/problem/{self.index}'
 
+    def is_special(self) -> bool:
+        return self.matches_any_tag(('*special',))
+
     def has_metadata(self) -> bool:
         """Returns whether the problem has metadata."""
         return self.contestId is not None and self.rating is not None
@@ -414,14 +417,19 @@ def cf_ratelimit(f: Callable[..., Any]) -> Callable[..., Any]:
 
 
 @cf_ratelimit
-async def _query_api(path: str, data: Any = None) -> Any:
+async def _query_api(path: str, data: Any = None, *, method: str = 'POST') -> Any:
     url = API_BASE_URL + path
     try:
         logger.info(f'Querying CF API at {url} with {data}')
         # Explicitly state encoding (though aiohttp accepts gzip by default)
         headers = {'Accept-Encoding': 'gzip'}
         assert _session is not None, 'Session not initialized. Call initialize() first.'
-        async with _session.post(url, data=data, headers=headers) as resp:
+        request = (
+            _session.get(url, params=data, headers=headers)
+            if method == 'GET'
+            else _session.post(url, data=data, headers=headers)
+        )
+        async with request as resp:
             try:
                 respjson = await resp.json()
             except aiohttp.ContentTypeError:
@@ -492,11 +500,33 @@ class contest:
             if 'not found' in e.comment:
                 raise ContestNotFoundError(e.comment, contest_id)
             raise
+        return contest._parse_standings(resp)
+
+    @staticmethod
+    async def public_standings(
+        *, contest_id: int, include_rows: bool = True
+    ) -> tuple[Contest, list[Problem], list[RanklistRow]]:
+        """Fetch the public official standings for a regular contest."""
+        try:
+            resp = await _query_api(
+                'contest.standings', {'contestId': contest_id}, method='GET'
+            )
+        except TrueApiError as e:
+            if 'not found' in e.comment:
+                raise ContestNotFoundError(e.comment, contest_id) from e
+            raise
+        return contest._parse_standings(resp, include_rows=include_rows)
+
+    @staticmethod
+    def _parse_standings(
+        resp: dict[str, Any], *, include_rows: bool = True
+    ) -> tuple[Contest, list[Problem], list[RanklistRow]]:
         contest_ = make_from_dict(Contest, resp['contest'])
         problems = [
             make_from_dict(Problem, problem_dict) for problem_dict in resp['problems']
         ]
-        for row in resp['rows']:
+        rows = resp['rows'] if include_rows else []
+        for row in rows:
             row['party']['members'] = [
                 make_from_dict(Member, member) for member in row['party']['members']
             ]
@@ -505,7 +535,7 @@ class contest:
                 make_from_dict(ProblemResult, problem_result)
                 for problem_result in row['problemResults']
             ]
-        ranklist = [make_from_dict(RanklistRow, row_dict) for row_dict in resp['rows']]
+        ranklist = [make_from_dict(RanklistRow, row_dict) for row_dict in rows]
         return contest_, problems, ranklist
 
 
@@ -598,7 +628,7 @@ class user:
         params = {}
         if activeOnly is not None:
             params['activeOnly'] = _bool_to_str(activeOnly)
-        resp = await _query_api('user.ratedList', params)
+        resp = await _query_api('user.ratedList', params, method='GET')
         return [make_from_dict(User, user_dict) for user_dict in resp]
 
     @staticmethod
@@ -622,8 +652,7 @@ class user:
         for submission in resp:
             submission['problem'] = make_from_dict(Problem, submission['problem'])
             submission['author']['members'] = [
-                make_from_dict(Member, member)
-                for member in submission['author']['members']
+                make_from_dict(Member, member) for member in submission['author']['members']
             ]
             submission['author'] = make_from_dict(Party, submission['author'])
         return [make_from_dict(Submission, submission_dict) for submission_dict in resp]

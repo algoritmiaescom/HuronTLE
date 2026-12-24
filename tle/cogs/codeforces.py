@@ -17,8 +17,19 @@ from tle.util.cache import ContestNotFound, ProblemsetNotCached
 from tle.util.db.user_db_conn import Gitgud
 
 _GITGUD_NO_SKIP_TIME = 3 * 60 * 60
-_GITGUD_SCORE_DISTRIB = (2, 3, 5, 8, 12, 17, 23)
-_GITGUD_MAX_ABS_DELTA_VALUE = 300
+_LEGACY_GITGUD_SCORES = (2, 3, 5, 8, 12, 17, 23)
+_GITGUD_SCORING_HELP = '\n'.join(
+    (
+        'Delta  | ' + ' | '.join(
+            (f'{delta:+d}' if delta else '0').rjust(4)
+            for delta in constants.GITGUD_POINTS_BY_DELTA
+        ),
+        'Points | ' + ' | '.join(
+            f'{points:>4d}' for points in constants.GITGUD_POINTS_BY_DELTA.values()
+        ),
+    )
+)
+_UPSOLVE_PAGE_SIZE = 10
 
 
 class CodeforcesCogError(commands.CommandError):
@@ -36,18 +47,23 @@ class Codeforces(commands.Cog):
         if delta is not None and delta % 100 != 0:
             raise CodeforcesCogError('Delta must be a multiple of 100.')
 
-        if delta is not None and abs(delta) > _GITGUD_MAX_ABS_DELTA_VALUE:
+        scoring = constants.GITGUD_POINTS_BY_DELTA
+        if delta is not None and delta not in scoring:
             raise CodeforcesCogError(
-                f'Delta must range from -{_GITGUD_MAX_ABS_DELTA_VALUE}'
-                f' to {_GITGUD_MAX_ABS_DELTA_VALUE}.'
+                f'Delta must range from {min(scoring)} to {max(scoring)}.'
             )
 
-        user_id = ctx.message.author.id
+        active_message = await self._active_challenge_message(ctx.message.author.id)
+        if active_message is not None:
+            raise CodeforcesCogError(active_message)
+
+    async def _active_challenge_message(self, user_id: int) -> str | None:
         active = await self.bot.user_db.check_challenge(user_id)
-        if active is not None:
-            _, _, name, contest_id, index, _ = active
-            url = f'{cf.CONTEST_BASE_URL}{contest_id}/problem/{index}'
-            raise CodeforcesCogError(f'You have an active challenge {name} at {url}')
+        if active is None:
+            return None
+        _, _, name, contest_id, index, _ = active
+        url = f'{cf.CONTEST_BASE_URL}{contest_id}/problem/{index}'
+        return f'You have an active challenge {name} at {url}'
 
     async def _gitgud(
         self, ctx: commands.Context, handle: str, problem: cf.Problem, delta: int
@@ -66,36 +82,61 @@ class Codeforces(commands.Cog):
         title = f'{problem.index}. {problem.name}'
         desc = self.bot.cf_cache.contest_cache.get_contest(problem.contestId).name
         embed = discord.Embed(title=title, url=problem.url, description=desc)
-        embed.add_field(name='Rating', value=problem.rating)
         await ctx.send(f'Challenge problem for `{handle}`', embed=embed)
 
-    @commands.hybrid_command(brief='Upsolve a problem')
+    @commands.hybrid_command(
+        brief='Upsolve a problem',
+        usage='[number|random]',
+        help=(
+            'Request an unsolved problem from a contest you participated in.\n'
+            'Choose a number from the list or use random to assign any eligible problem.\n'
+            + _GITGUD_SCORING_HELP
+        ),
+    )
     @cf_common.user_guard(group='gitgud')
-    async def upsolve(self, ctx: commands.Context, choice: int = -1) -> None:
-        """Request an unsolved problem from a contest you participated in
-        delta  | -300 | -200 | -100 |  0  | +100 | +200 | +300
-        points |   2  |   3  |   5  |  8  |  12  |  17  |  23
-        """
-        await self._validate_gitgud_status(ctx, delta=None)
+    async def upsolve(self, ctx: commands.Context, choice: str | None = None) -> None:
+        pick_random = choice is not None and choice.casefold() == 'random'
+        position = 0
+        if choice is not None and not pick_random:
+            try:
+                position = int(choice)
+            except ValueError as error:
+                raise CodeforcesCogError('Choose a problem number or use random.') from error
+
+        active_message = await self._active_challenge_message(ctx.message.author.id)
+        if active_message is not None:
+            await ctx.send(active_message)
         (handle,) = await cf_common.resolve_handles(
             ctx, self.converter, ('!' + str(ctx.author),)
         )
         user = await self.bot.user_db.fetch_cf_user(handle)
         rating = round(user.effective_rating, -2)
-        resp = await cf.user.rating(handle=handle)
-        contests = {change.contestId for change in resp}
         submissions = await cf.user.status(handle=handle)
+        contests = {
+            sub.contestId
+            for sub in submissions
+            if sub.contestId is not None
+            and sub.author.participantType
+            in ('CONTESTANT', 'VIRTUAL', 'OUT_OF_COMPETITION')
+        }
         solved = {sub.problem.name for sub in submissions if sub.verdict == 'OK'}
         problems = [
             prob
             for prob in self.bot.cf_cache.problem_cache.problems
             if prob.name not in solved
+            and not prob.is_special()
             and prob.contestId in contests
-            and abs(rating - prob.rating) <= 300
+            and prob.rating is not None
+            and prob.rating - rating in constants.GITGUD_POINTS_BY_DELTA
         ]
 
         if not problems:
             raise CodeforcesCogError('Problems not found within the search parameters')
+
+        if pick_random and active_message is None:
+            problem = random.choice(problems)
+            await self._gitgud(ctx, handle, problem, problem.rating - rating)
+            return
 
         problems.sort(
             key=lambda problem: (
@@ -106,17 +147,31 @@ class Codeforces(commands.Cog):
             reverse=True,
         )
 
-        if choice > 0 and choice <= len(problems):
-            problem = problems[choice - 1]
+        if active_message is None and 0 < position <= len(problems):
+            problem = problems[position - 1]
             await self._gitgud(ctx, handle, problem, problem.rating - rating)
         else:
-            msg = '\n'.join(
-                f'{i + 1}: [{prob.name}]({prob.url}) [{prob.rating}]'
-                for i, prob in enumerate(problems[:5])
-            )
             title = f'Select a problem to upsolve (1-{len(problems)}):'
-            embed = discord_common.cf_color_embed(title=title, description=msg)
-            await ctx.send(embed=embed)
+            pages = []
+            for page_index, chunk in enumerate(
+                paginator.chunkify(problems, _UPSOLVE_PAGE_SIZE)
+            ):
+                first_number = page_index * _UPSOLVE_PAGE_SIZE + 1
+                description = '\n'.join(
+                    f'{number}: [{problem.name}]({problem.url}) [{problem.rating}]'
+                    for number, problem in enumerate(chunk, start=first_number)
+                )
+                embed = discord_common.cf_color_embed(
+                    title=title, description=description
+                )
+                pages.append((None, embed))
+            await paginator.paginate(
+                ctx.channel,
+                pages,
+                wait_time=5 * 60,
+                set_pagenum_footers=True,
+                ctx=ctx,
+            )
 
     @commands.command(brief='Recommend a problem', usage='[+tag..] [~tag..] [rating]')
     @cf_common.user_guard(group='gitgud')
@@ -138,6 +193,7 @@ class Codeforces(commands.Cog):
             for prob in self.bot.cf_cache.problem_cache.problems
             if prob.rating == rating
             and prob.name not in solved
+            and not prob.is_special()
             and not cf_common.is_contest_writer(prob.contestId, handle)
             and prob.matches_all_tags(tags)
             and not prob.matches_any_tag(bantags)
@@ -287,14 +343,24 @@ class Codeforces(commands.Cog):
         embed = discord_common.cf_color_embed(description=msg)
         await ctx.send(f'Mashup contest for `{str_handles}`', embed=embed)
 
-    @commands.hybrid_command(brief='Challenge')
+    @commands.hybrid_command(
+        brief='Challenge',
+        usage='[delta|random]',
+        help=(
+            'Request a problem for gitgud points.\n'
+            'Use random to pick any eligible problem within 400 rating points.\n'
+            + _GITGUD_SCORING_HELP
+        ),
+    )
     @cf_common.user_guard(group='gitgud')
-    async def gitgud(self, ctx: commands.Context, delta: int = 0) -> None:
-        """Request a problem for gitgud points.
-        delta  | -300 | -200 | -100 |  0  | +100 | +200 | +300
-        points |   2  |   3  |   5  |  8  |  12  |  17  |  23
-        """
-        await self._validate_gitgud_status(ctx, delta)
+    async def gitgud(self, ctx: commands.Context, delta: str = '0') -> None:
+        requested_delta = None
+        if delta.casefold() != 'random':
+            try:
+                requested_delta = int(delta)
+            except ValueError as error:
+                raise CodeforcesCogError('Enter a rating delta or use random.') from error
+        await self._validate_gitgud_status(ctx, requested_delta)
         (handle,) = await cf_common.resolve_handles(
             ctx, self.converter, ('!' + str(ctx.author),)
         )
@@ -304,14 +370,16 @@ class Codeforces(commands.Cog):
         solved = {sub.problem.name for sub in submissions}
         noguds = await self.bot.user_db.get_noguds(ctx.message.author.id)
 
+        eligible_deltas = (
+            constants.GITGUD_POINTS_BY_DELTA if requested_delta is None else (requested_delta,)
+        )
         problems = [
             prob
             for prob in self.bot.cf_cache.problem_cache.problems
-            if (
-                prob.rating == rating + delta
-                and prob.name not in solved
-                and prob.name not in noguds
-            )
+            if prob.rating is not None
+            and prob.rating - rating in eligible_deltas
+            and prob.name not in solved
+            and prob.name not in noguds
         ]
 
         def check(problem: cf.Problem) -> bool:
@@ -324,6 +392,11 @@ class Codeforces(commands.Cog):
         if not problems:
             raise CodeforcesCogError('No problem to assign')
 
+        if requested_delta is None:
+            problem = random.choice(problems)
+            await self._gitgud(ctx, handle, problem, problem.rating - rating)
+            return
+
         problems.sort(
             key=lambda problem: (
                 self.bot.cf_cache.contest_cache.get_contest(
@@ -333,7 +406,7 @@ class Codeforces(commands.Cog):
         )
 
         choice = max(random.randrange(len(problems)) for _ in range(2))
-        await self._gitgud(ctx, handle, problems[choice], delta)
+        await self._gitgud(ctx, handle, problems[choice], requested_delta)
 
     @commands.hybrid_command(brief='Print user gitgud history')
     async def gitlog(
@@ -345,13 +418,14 @@ class Codeforces(commands.Cog):
         """
 
         def make_line(entry: tuple) -> str:
-            issue, finish, name, contest, index, delta, status = entry
+            _, finish, name, _, _, delta, status, points = entry
             problem = self.bot.cf_cache.problem_cache.problem_by_name[name]
             line = f'[{name}]({problem.url})\N{EN SPACE}[{problem.rating}]'
-            if finish:
+            if finish is not None and status == Gitgud.GOTGUD:
                 time_str = cf_common.days_ago(finish)
-                points = f'{_GITGUD_SCORE_DISTRIB[delta // 100 + 3]:+}'
-                line += f'\N{EN SPACE}{time_str}\N{EN SPACE}[{points}]'
+                if points is None:
+                    points = _LEGACY_GITGUD_SCORES[delta // 100 + 3]
+                line += f'\N{EN SPACE}{time_str}\N{EN SPACE}[{points:+}]'
             return line
 
         def make_page(chunk: Sequence[tuple]) -> tuple[str, discord.Embed]:
@@ -395,15 +469,16 @@ class Codeforces(commands.Cog):
         if name not in solved:
             raise CodeforcesCogError("You haven't completed your challenge.")
 
-        delta = _GITGUD_SCORE_DISTRIB[delta // 100 + 3]
+        points = constants.GITGUD_POINTS_BY_DELTA[delta]
         finish_time = int(datetime.datetime.now().timestamp())
         rc = await self.bot.user_db.complete_challenge(
-            user_id, challenge_id, finish_time, delta
+            user_id, challenge_id, finish_time, points
         )
         if rc == 1:
             duration = cf_common.pretty_time_format(finish_time - issue_time)
+            unit = 'point' if points == 1 else 'points'
             await ctx.send(
-                f'Challenge completed in {duration}. {handle} gained {delta} points.'
+                f'Challenge completed in {duration}. {handle} gained {points} {unit}.'
             )
         else:
             await ctx.send('You have already claimed your points')
