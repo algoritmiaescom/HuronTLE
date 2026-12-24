@@ -26,7 +26,9 @@ async def test_duel_challenge_difficulty(
     lowest_rating, args, available_ratings, expected_rating
 ):
     problems = [
-        cf.Problem(1, None, 'A', f'Math {rating}', 'PROGRAMMING', None, rating, ['math'])
+        cf.Problem(
+            1, None, 'A', f'Math {rating}', 'PROGRAMMING', None, rating, ['math']
+        )
         for rating in available_ratings
     ]
     user_db = SimpleNamespace(

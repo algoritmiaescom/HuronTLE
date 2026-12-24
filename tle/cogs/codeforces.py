@@ -20,11 +20,13 @@ _GITGUD_NO_SKIP_TIME = 3 * 60 * 60
 _LEGACY_GITGUD_SCORES = (2, 3, 5, 8, 12, 17, 23)
 _GITGUD_SCORING_HELP = '\n'.join(
     (
-        'Delta  | ' + ' | '.join(
+        'Delta  | '
+        + ' | '.join(
             (f'{delta:+d}' if delta else '0').rjust(4)
             for delta in constants.GITGUD_POINTS_BY_DELTA
         ),
-        'Points | ' + ' | '.join(
+        'Points | '
+        + ' | '.join(
             f'{points:>4d}' for points in constants.GITGUD_POINTS_BY_DELTA.values()
         ),
     )
@@ -89,8 +91,8 @@ class Codeforces(commands.Cog):
         usage='[number|random]',
         help=(
             'Request an unsolved problem from a contest you participated in.\n'
-            'Choose a number from the list or use random to assign any eligible problem.\n'
-            + _GITGUD_SCORING_HELP
+            'Choose a number from the list or use random to assign '
+            'any eligible problem.\n' + _GITGUD_SCORING_HELP
         ),
     )
     @cf_common.user_guard(group='gitgud')
@@ -101,7 +103,9 @@ class Codeforces(commands.Cog):
             try:
                 position = int(choice)
             except ValueError as error:
-                raise CodeforcesCogError('Choose a problem number or use random.') from error
+                raise CodeforcesCogError(
+                    'Choose a problem number or use random.'
+                ) from error
 
         active_message = await self._active_challenge_message(ctx.message.author.id)
         if active_message is not None:
@@ -359,7 +363,9 @@ class Codeforces(commands.Cog):
             try:
                 requested_delta = int(delta)
             except ValueError as error:
-                raise CodeforcesCogError('Enter a rating delta or use random.') from error
+                raise CodeforcesCogError(
+                    'Enter a rating delta or use random.'
+                ) from error
         await self._validate_gitgud_status(ctx, requested_delta)
         (handle,) = await cf_common.resolve_handles(
             ctx, self.converter, ('!' + str(ctx.author),)
@@ -371,7 +377,9 @@ class Codeforces(commands.Cog):
         noguds = await self.bot.user_db.get_noguds(ctx.message.author.id)
 
         eligible_deltas = (
-            constants.GITGUD_POINTS_BY_DELTA if requested_delta is None else (requested_delta,)
+            constants.GITGUD_POINTS_BY_DELTA
+            if requested_delta is None
+            else (requested_delta,)
         )
         problems = [
             prob

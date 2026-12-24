@@ -13,12 +13,26 @@ pytestmark = pytest.mark.integration
 @pytest.mark.parametrize('applied', [False, True])
 async def test_vcrecover_reports_outcome(applied):
     vc = SimpleNamespace(guild_id='10', contest_id=2294, status=0, finish_time=0)
-    cog = Contests(SimpleNamespace(user_db=SimpleNamespace(get_rated_vc=AsyncMock(return_value=vc))))
+    cog = Contests(
+        SimpleNamespace(
+            user_db=SimpleNamespace(get_rated_vc=AsyncMock(return_value=vc))
+        )
+    )
     ctx = MagicMock()
     ctx.guild.id = 10
-    report = {'applied': applied, 'contest_id': 2294, 'participants': [
-        {'handle': 'Tester', 'old_rating': 1500, 'delta': 29, 'min_delta': 29, 'max_delta': 31},
-    ]}
+    report = {
+        'applied': applied,
+        'contest_id': 2294,
+        'participants': [
+            {
+                'handle': 'Tester',
+                'old_rating': 1500,
+                'delta': 29,
+                'min_delta': 29,
+                'max_delta': 31,
+            },
+        ],
+    }
     process = SimpleNamespace(
         returncode=0,
         communicate=AsyncMock(return_value=(json.dumps(report).encode(), b'')),
@@ -39,7 +53,11 @@ async def test_vcrecover_reports_outcome(applied):
 
 async def test_vcrecover_rejects_other_guild():
     vc = SimpleNamespace(guild_id='11', status=0)
-    cog = Contests(SimpleNamespace(user_db=SimpleNamespace(get_rated_vc=AsyncMock(return_value=vc))))
+    cog = Contests(
+        SimpleNamespace(
+            user_db=SimpleNamespace(get_rated_vc=AsyncMock(return_value=vc))
+        )
+    )
     ctx = SimpleNamespace(guild=SimpleNamespace(id=10))
     with patch('asyncio.create_subprocess_exec', AsyncMock()) as run:
         with pytest.raises(ContestCogError, match='No pending virtual'):
