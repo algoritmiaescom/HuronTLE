@@ -61,7 +61,7 @@ For an update, back up `data/`, pull the latest `master`, and run `docker compos
 
 ## Contributing and deployment
 
-Open pull requests against `master` in this fork. `HuronTLE tests` must pass before merging. The club's reviewers approve community PRs, and repository administrators can use the review exception from within a PR.
+Open pull requests against `master` in this fork. Only repository administrators can merge them, and `HuronTLE tests` must pass before merging.
 
 The club's Azure instance deploys from `master` with systemd. After the merged commit passes `HuronTLE tests` on GitHub, Azure runs the tests, switches the bot to the new release, and verifies its connection to Discord. It restores the previous release if startup fails. Persistent data and Discord credentials stay on the VM.
 
