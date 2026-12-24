@@ -1,16 +1,17 @@
-name: Club tests
+name: HuronTLE tests
 
 on:
   pull_request:
-    branches: [club]
+    branches: [master]
   push:
-    branches: [club]
+    branches: [master]
 
 permissions:
   contents: read
 
 jobs:
   test:
+    name: HuronTLE tests
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
