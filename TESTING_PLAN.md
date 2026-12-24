@@ -2,7 +2,7 @@
 
 ## Current State
 
-**355 tests** pass across Layer 1 (unit), Layer 2 (component), and Layer 3 (integration), implemented through Step 10. CI runs on Python 3.10/3.11/3.12 with codecov reporting.
+**355 tests** pass across Layer 1 (unit), Layer 2 (component), and Layer 3 (integration), implemented through Step 10. CI runs on Python 3.11/3.12 with codecov reporting.
 
 **What's tested:**
 - Layer 1 (unit): `table.py`, `handledict.py`, `codeforces_api.py` (namedtuples + helpers), `codeforces_common.py` (pure functions + SubFilter), `rating_calculator.py`, `events.py`, `tasks.py`, `paginator.py`
@@ -844,7 +844,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.11", "3.12"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
