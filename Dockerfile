@@ -3,7 +3,7 @@ FROM python:3.11-slim AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libcairo2-dev libgirepository-2.0-dev \
-    build-essential cmake gcc meson \
+    libjpeg-dev zlib1g-dev libfreetype-dev build-essential cmake gcc meson \
     && rm -rf /var/lib/apt/lists/*
 
 ENV PYTHONPATH=/usr/lib/python3/dist-packages
@@ -17,7 +17,7 @@ FROM python:3.11-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libcairo2 gir1.2-pango-1.0 gobject-introspection \
-    fonts-noto-cjk \
+    libjpeg62-turbo zlib1g libfreetype6 fonts-noto-cjk \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /install /usr/local

@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools >= 84.1.0"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "TLE"
 version = "0.1.0"
@@ -12,6 +16,8 @@ dependencies = [
   "matplotlib >= 3.7, < 4",
   "seaborn >= 0.12, < 1",
   # Images
+  # Use the upstream CVE-2026-137940 fix until Pillow 13.1.0 is released.
+  "Pillow @ https://github.com/python-pillow/Pillow/archive/f1d7ae17507a9131ee5f7599dd045a6ef4d40e08.tar.gz#sha256=df52016021bf423b62e56a09d5feb303d3ff429c320df4b2dbe7dff6bff25e05",
   "pycairo >= 1.24, < 2",
   "PyGObject >= 3.42, < 4",
   # Database
