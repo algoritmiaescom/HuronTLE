@@ -1,0 +1,29 @@
+name: Club tests
+
+on:
+  pull_request:
+    branches: [club]
+  push:
+    branches: [club]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcairo2-dev libgirepository1.0-dev gir1.2-pango-1.0
+      - name: Install bot and test dependencies
+        run: |
+          printf 'PyGObject==3.42.2\n' > "$RUNNER_TEMP/constraints.txt"
+          python -m pip install --constraint "$RUNNER_TEMP/constraints.txt" '.[test]'
+      - name: Run tests
+        run: python -m pytest -q
