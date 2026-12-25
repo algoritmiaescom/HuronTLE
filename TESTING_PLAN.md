@@ -556,6 +556,12 @@ Tests to write:
 - test_teamrate_calculation
 ```
 
+#### `test_ratedvc.py`
+
+The start-card regression test runs the `;ratedvc` command with a mocked
+Discord context and Codeforces calls. It checks the full profile link in the
+card for handles with one, multiple, and zero underscores.
+
 #### `test_duel_cog.py`
 
 ```
@@ -640,7 +646,9 @@ E2E-05: Contest reminders
   - Verify reminder sent before contest
 
 E2E-06: Rated virtual contest
-  - ;ratedvc <contest_id> @user1 @user2
+  - Run ;ratedvc <contest_id> @user1 @user2 in the configured test channel.
+  - Include a participant with an underscore in their Codeforces handle.
+  - Check that the start card shows the handle as written and opens its profile.
   - Complete contest
   - ;vcratings -> updated
 ```
