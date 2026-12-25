@@ -18,12 +18,25 @@ from tle.util.db.user_db_conn import Gitgud
 
 _GITGUD_NO_SKIP_TIME = 3 * 60 * 60
 _LEGACY_GITGUD_SCORES = (2, 3, 5, 8, 12, 17, 23)
+_GITGUD_MIN_DELTA = min(constants.GITGUD_POINTS_BY_DELTA)
+_GITGUD_MAX_DELTA = max(constants.GITGUD_POINTS_BY_DELTA)
+
+
+def _format_delta(delta: int) -> str:
+    return f'{delta:+d}' if delta else '0'
+
+
+def _format_delta_range(lower: int, upper: int) -> str:
+    if lower == upper:
+        return _format_delta(lower)
+    return f'{_format_delta(lower)} to {_format_delta(upper)}'
+
+
 _GITGUD_SCORING_HELP = '\n'.join(
     (
         'Delta  | '
         + ' | '.join(
-            (f'{delta:+d}' if delta else '0').rjust(4)
-            for delta in constants.GITGUD_POINTS_BY_DELTA
+            _format_delta(delta).rjust(4) for delta in constants.GITGUD_POINTS_BY_DELTA
         ),
         'Points | '
         + ' | '.join(
@@ -43,17 +56,55 @@ class Codeforces(commands.Cog):
         self.bot = bot
         self.converter = commands.MemberConverter()
 
-    async def _validate_gitgud_status(
-        self, ctx: commands.Context, delta: int | None
-    ) -> None:
-        if delta is not None and delta % 100 != 0:
+    @staticmethod
+    def _validate_delta(delta: int) -> None:
+        if delta % 100 != 0:
             raise CodeforcesCogError('Delta must be a multiple of 100.')
 
         scoring = constants.GITGUD_POINTS_BY_DELTA
-        if delta is not None and delta not in scoring:
+        if delta not in scoring:
             raise CodeforcesCogError(
                 f'Delta must range from {min(scoring)} to {max(scoring)}.'
             )
+
+    @classmethod
+    def _resolve_delta_range(
+        cls,
+        ctx: commands.Context,
+        min_limit: int | None,
+        max_limit: int | None,
+    ) -> tuple[int, int]:
+        scoring = constants.GITGUD_POINTS_BY_DELTA
+        min_allowed = min(scoring)
+        max_allowed = max(scoring)
+
+        if min_limit is None and max_limit is None:
+            return min_allowed, max_allowed
+
+        if ctx.interaction is None:
+            if max_limit is None:
+                assert min_limit is not None
+                lower = upper = min_limit
+            else:
+                lower = min_allowed if min_limit is None else min_limit
+                upper = max_limit
+        else:
+            lower = min_allowed if min_limit is None else min_limit
+            upper = max_allowed if max_limit is None else max_limit
+
+        cls._validate_delta(lower)
+        cls._validate_delta(upper)
+        if lower > upper:
+            raise CodeforcesCogError(
+                'Minimum delta cannot be greater than maximum delta.'
+            )
+        return lower, upper
+
+    async def _validate_gitgud_status(
+        self, ctx: commands.Context, delta: int | None
+    ) -> None:
+        if delta is not None:
+            self._validate_delta(delta)
 
         active_message = await self._active_challenge_message(ctx.message.author.id)
         if active_message is not None:
@@ -88,24 +139,46 @@ class Codeforces(commands.Cog):
 
     @commands.hybrid_command(
         brief='Upsolve a problem',
-        usage='[number|random]',
+        usage='[number|random] [min_limit [max_limit]]',
         help=(
             'Request an unsolved problem from a contest you participated in.\n'
-            'Choose a number from the list or use random to assign '
-            'any eligible problem.\n' + _GITGUD_SCORING_HELP
+            'Choose a number from the list or use random to assign any eligible '
+            f'problem within {_format_delta(_GITGUD_MIN_DELTA)} to '
+            f'{_format_delta(_GITGUD_MAX_DELTA)} rating points.\n'
+            'Optionally filter by delta range: pass min_limit and max_limit '
+            '(or a single delta with random) with the prefix command, or set '
+            'min_limit and/or max_limit independently in the slash command.\n'
+            + _GITGUD_SCORING_HELP
         ),
     )
     @cf_common.user_guard(group='gitgud')
-    async def upsolve(self, ctx: commands.Context, choice: str | None = None) -> None:
+    async def upsolve(
+        self,
+        ctx: commands.Context,
+        choice: str | None = None,
+        min_limit: int | None = None,
+        max_limit: int | None = None,
+    ) -> None:
         pick_random = choice is not None and choice.casefold() == 'random'
-        position = 0
-        if choice is not None and not pick_random:
+        position: int | None = None
+        has_range_filter = min_limit is not None or max_limit is not None
+
+        if pick_random or choice is None:
+            lower, upper = self._resolve_delta_range(ctx, min_limit, max_limit)
+        else:
             try:
-                position = int(choice)
+                first_int = int(choice)
             except ValueError as error:
                 raise CodeforcesCogError(
                     'Choose a problem number or use random.'
                 ) from error
+
+            if ctx.interaction is None and min_limit is not None and max_limit is None:
+                lower, upper = self._resolve_delta_range(ctx, first_int, min_limit)
+                has_range_filter = True
+            else:
+                position = first_int
+                lower, upper = self._resolve_delta_range(ctx, min_limit, max_limit)
 
         active_message = await self._active_challenge_message(ctx.message.author.id)
         if active_message is not None:
@@ -124,7 +197,7 @@ class Codeforces(commands.Cog):
             in ('CONTESTANT', 'VIRTUAL', 'OUT_OF_COMPETITION')
         }
         solved = {sub.problem.name for sub in submissions if sub.verdict == 'OK'}
-        problems = [
+        all_problems = [
             prob
             for prob in self.bot.cf_cache.problem_cache.problems
             if prob.name not in solved
@@ -133,16 +206,7 @@ class Codeforces(commands.Cog):
             and prob.rating is not None
             and prob.rating - rating in constants.GITGUD_POINTS_BY_DELTA
         ]
-
-        if not problems:
-            raise CodeforcesCogError('Problems not found within the search parameters')
-
-        if pick_random and active_message is None:
-            problem = random.choice(problems)
-            await self._gitgud(ctx, handle, problem, problem.rating - rating)
-            return
-
-        problems.sort(
+        all_problems.sort(
             key=lambda problem: (
                 self.bot.cf_cache.contest_cache.get_contest(
                     problem.contestId
@@ -150,32 +214,59 @@ class Codeforces(commands.Cog):
             ),
             reverse=True,
         )
+        indexed_problems = [
+            (number, prob)
+            for number, prob in enumerate(all_problems, start=1)
+            if lower <= prob.rating - rating <= upper
+        ]
 
-        if active_message is None and 0 < position <= len(problems):
-            problem = problems[position - 1]
+        if not indexed_problems:
+            raise CodeforcesCogError('Problems not found within the search parameters')
+
+        if pick_random and active_message is None:
+            problem = random.choice([prob for _, prob in indexed_problems])
             await self._gitgud(ctx, handle, problem, problem.rating - rating)
-        else:
-            title = f'Select a problem to upsolve (1-{len(problems)}):'
-            pages = []
-            for page_index, chunk in enumerate(
-                paginator.chunkify(problems, _UPSOLVE_PAGE_SIZE)
-            ):
-                first_number = page_index * _UPSOLVE_PAGE_SIZE + 1
-                description = '\n'.join(
-                    f'{number}: [{problem.name}]({problem.url}) [{problem.rating}]'
-                    for number, problem in enumerate(chunk, start=first_number)
-                )
-                embed = discord_common.cf_color_embed(
-                    title=title, description=description
-                )
-                pages.append((None, embed))
-            await paginator.paginate(
-                ctx.channel,
-                pages,
-                wait_time=5 * 60,
-                set_pagenum_footers=True,
-                ctx=ctx,
+            return
+
+        if active_message is None and position is not None:
+            selected = next(
+                (prob for number, prob in indexed_problems if number == position),
+                None,
             )
+            if selected is not None:
+                await self._gitgud(ctx, handle, selected, selected.rating - rating)
+                return
+            if has_range_filter:
+                range_label = _format_delta_range(lower, upper)
+                await ctx.send(
+                    f'Problem {position} is not in the selected delta range '
+                    f'({range_label}).'
+                )
+
+        if has_range_filter:
+            range_label = _format_delta_range(lower, upper)
+            title = (
+                f'Select a problem to upsolve '
+                f'({len(indexed_problems)} in {range_label}):'
+            )
+        else:
+            title = f'Select a problem to upsolve (1-{len(all_problems)}):'
+
+        pages = []
+        for chunk in paginator.chunkify(indexed_problems, _UPSOLVE_PAGE_SIZE):
+            description = '\n'.join(
+                f'{number}: [{problem.name}]({problem.url}) [{problem.rating}]'
+                for number, problem in chunk
+            )
+            embed = discord_common.cf_color_embed(title=title, description=description)
+            pages.append((None, embed))
+        await paginator.paginate(
+            ctx.channel,
+            pages,
+            wait_time=5 * 60,
+            set_pagenum_footers=True,
+            ctx=ctx,
+        )
 
     @commands.command(brief='Recommend a problem', usage='[+tag..] [~tag..] [rating]')
     @cf_common.user_guard(group='gitgud')
@@ -349,24 +440,26 @@ class Codeforces(commands.Cog):
 
     @commands.hybrid_command(
         brief='Challenge',
-        usage='[delta|random]',
+        usage='[min_limit [max_limit]]',
         help=(
             'Request a problem for gitgud points.\n'
-            'Use random to pick any eligible problem within 400 rating points.\n'
-            + _GITGUD_SCORING_HELP
+            'With no arguments, picks an eligible problem within '
+            f'{_format_delta(_GITGUD_MIN_DELTA)} to '
+            f'{_format_delta(_GITGUD_MAX_DELTA)} rating points.\n'
+            'Pass a single delta (e.g. ;gitgud 0) for an exact offset, or '
+            'min_limit and max_limit for a range. In the slash command, '
+            'min_limit and max_limit can be set independently.\n' + _GITGUD_SCORING_HELP
         ),
     )
     @cf_common.user_guard(group='gitgud')
-    async def gitgud(self, ctx: commands.Context, delta: str = '0') -> None:
-        requested_delta = None
-        if delta.casefold() != 'random':
-            try:
-                requested_delta = int(delta)
-            except ValueError as error:
-                raise CodeforcesCogError(
-                    'Enter a rating delta or use random.'
-                ) from error
-        await self._validate_gitgud_status(ctx, requested_delta)
+    async def gitgud(
+        self,
+        ctx: commands.Context,
+        min_limit: int | None = None,
+        max_limit: int | None = None,
+    ) -> None:
+        lower, upper = self._resolve_delta_range(ctx, min_limit, max_limit)
+        await self._validate_gitgud_status(ctx, None)
         (handle,) = await cf_common.resolve_handles(
             ctx, self.converter, ('!' + str(ctx.author),)
         )
@@ -376,16 +469,12 @@ class Codeforces(commands.Cog):
         solved = {sub.problem.name for sub in submissions}
         noguds = await self.bot.user_db.get_noguds(ctx.message.author.id)
 
-        eligible_deltas = (
-            constants.GITGUD_POINTS_BY_DELTA
-            if requested_delta is None
-            else (requested_delta,)
-        )
         problems = [
             prob
             for prob in self.bot.cf_cache.problem_cache.problems
             if prob.rating is not None
-            and prob.rating - rating in eligible_deltas
+            and prob.rating - rating in constants.GITGUD_POINTS_BY_DELTA
+            and lower <= prob.rating - rating <= upper
             and prob.name not in solved
             and prob.name not in noguds
         ]
@@ -400,11 +489,6 @@ class Codeforces(commands.Cog):
         if not problems:
             raise CodeforcesCogError('No problem to assign')
 
-        if requested_delta is None:
-            problem = random.choice(problems)
-            await self._gitgud(ctx, handle, problem, problem.rating - rating)
-            return
-
         problems.sort(
             key=lambda problem: (
                 self.bot.cf_cache.contest_cache.get_contest(
@@ -414,7 +498,8 @@ class Codeforces(commands.Cog):
         )
 
         choice = max(random.randrange(len(problems)) for _ in range(2))
-        await self._gitgud(ctx, handle, problems[choice], requested_delta)
+        problem = problems[choice]
+        await self._gitgud(ctx, handle, problem, problem.rating - rating)
 
     @commands.hybrid_command(brief='Print user gitgud history')
     async def gitlog(
