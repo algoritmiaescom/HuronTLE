@@ -116,6 +116,7 @@ async def cog_env(user_db):
     ctx.message.author = ctx.author
     ctx.guild = MagicMock()
     ctx.guild.id = 1
+    ctx.interaction = None
 
     return cog, ctx, bot, problems
 
@@ -132,12 +133,12 @@ class TestValidateGitgudStatus:
     async def test_delta_too_large(self, cog_env):
         cog, ctx, _, _ = cog_env
         with pytest.raises(CodeforcesCogError, match='Delta must range'):
-            await cog._validate_gitgud_status(ctx, delta=500)
+            await cog._validate_gitgud_status(ctx, delta=600)
 
     async def test_delta_too_negative(self, cog_env):
         cog, ctx, _, _ = cog_env
         with pytest.raises(CodeforcesCogError, match='Delta must range'):
-            await cog._validate_gitgud_status(ctx, delta=-500)
+            await cog._validate_gitgud_status(ctx, delta=-600)
 
     async def test_active_challenge_raises(self, cog_env):
         cog, ctx, bot, problems = cog_env
@@ -269,15 +270,21 @@ async def test_upsolve_shows_pages_with_an_active_challenge(cog_env, choice):
 async def test_upsolve_random_uses_all_eligible_problems(cog_env):
     cog, ctx, bot, _ = cog_env
     eligible = [
-        _make_problem(name=f'Candidate {number}', rating=3000)
-        for number in range(1, 22)
+        _make_problem(name='Lower bound', rating=2500),
+        *(
+            _make_problem(name=f'Candidate {number}', rating=3000)
+            for number in range(1, 20)
+        ),
+        _make_problem(name='Upper bound', rating=3500),
     ]
     solved = _make_problem(name='Solved', rating=3000)
-    too_hard = _make_problem(name='Too hard', rating=3500)
+    too_easy = _make_problem(name='Too easy', rating=2400)
+    too_hard = _make_problem(name='Too hard', rating=3600)
     other_contest = _make_problem(contestId=2, name='Other contest', rating=3000)
     special = _make_problem(name='Special', rating=3000, tags=['*special problem'])
     bot.cf_cache.problem_cache.problems = eligible + [
         solved,
+        too_easy,
         too_hard,
         other_contest,
         special,
@@ -303,17 +310,19 @@ async def test_upsolve_random_uses_all_eligible_problems(cog_env):
     choose.assert_called_once_with(eligible)
     active = await bot.user_db.check_challenge(ctx.author.id)
     assert active[2] == eligible[-1].name
+    assert active[-1] == 500
+    assert not ctx.send.await_args.kwargs['embed'].fields
 
 
 @pytest.mark.parametrize('selected_index', [0, 2])
-async def test_gitgud_random_samples_eligible_problems_and_stores_actual_delta(
+async def test_gitgud_default_range_samples_eligible_problems_and_stores_actual_delta(
     cog_env, selected_index
 ):
     cog, ctx, bot, _ = cog_env
     eligible = [
-        _make_problem(name='Lower bound', rating=2600),
+        _make_problem(name='Lower bound', rating=2500),
         _make_problem(name='At rating', rating=3000),
-        _make_problem(name='Upper bound', rating=3400),
+        _make_problem(name='Upper bound', rating=3500),
     ]
     attempted = _make_problem(name='Attempted', rating=3000)
     skipped = _make_problem(name='Skipped', rating=3000)
@@ -323,8 +332,8 @@ async def test_gitgud_random_samples_eligible_problems_and_stores_actual_delta(
     bot.cf_cache.problem_cache.problems = eligible + [
         attempted,
         skipped,
-        _make_problem(name='Too easy', rating=2500),
-        _make_problem(name='Too hard', rating=3500),
+        _make_problem(name='Too easy', rating=2400),
+        _make_problem(name='Too hard', rating=3600),
         _make_problem(name='Unrated', rating=None),
         _make_problem(name='Special', rating=3000, tags=['*special problem']),
         _make_problem(contestId=2, name='Writer problem', rating=3000),
@@ -348,12 +357,13 @@ async def test_gitgud_random_samples_eligible_problems_and_stores_actual_delta(
             side_effect=lambda cid, _: cid == 2,
         ),
         patch(
-            'tle.cogs.codeforces.random.choice', return_value=eligible[selected_index]
-        ) as choose,
+            'tle.cogs.codeforces.random.randrange', return_value=selected_index
+        ) as randrange,
     ):
-        await Codeforces.gitgud.callback(cog, ctx, 'RANDOM')
+        await Codeforces.gitgud.callback(cog, ctx)
 
-    choose.assert_called_once_with(eligible)
+    assert randrange.call_count == 2
+    assert all(call.args == (len(eligible),) for call in randrange.call_args_list)
     problem = eligible[selected_index]
     active = await bot.user_db.check_challenge(ctx.author.id)
     assert active[2] == problem.name
@@ -361,7 +371,9 @@ async def test_gitgud_random_samples_eligible_problems_and_stores_actual_delta(
     assert not ctx.send.await_args.kwargs['embed'].fields
 
 
-@pytest.mark.parametrize(('delta', 'points'), [(-400, 1), (400, 55)])
+@pytest.mark.parametrize(
+    ('delta', 'points'), [(-500, 1), (-400, 1), (400, 55), (500, 89)]
+)
 @pytest.mark.parametrize('source', ['gitgud', 'upsolve'])
 async def test_gitgud_scoring_limits(cog_env, delta, points, source):
     cog, ctx, bot, _ = cog_env
@@ -383,7 +395,7 @@ async def test_gitgud_scoring_limits(cog_env, delta, points, source):
         patch('tle.util.codeforces_common.is_contest_writer', return_value=False),
     ):
         if source == 'gitgud':
-            await Codeforces.gitgud.callback(cog, ctx, str(delta))
+            await Codeforces.gitgud.callback(cog, ctx, delta)
         else:
             await Codeforces.upsolve.callback(cog, ctx, '1')
         active = await bot.user_db.check_challenge(ctx.author.id)
@@ -394,6 +406,306 @@ async def test_gitgud_scoring_limits(cog_env, delta, points, source):
     assert history.points_awarded == points
     (leaderboard,) = await bot.user_db.get_gudgitters()
     assert leaderboard.score == points
+
+
+@pytest.mark.parametrize(
+    ('is_slash', 'min_limit', 'max_limit', 'expected_names'),
+    [
+        (False, 0, None, ['Delta 0']),
+        (False, 200, None, ['Delta +200']),
+        (False, -200, 200, ['Delta -200', 'Delta 0', 'Delta +200']),
+        (False, 100, 300, ['Delta +200']),
+        (False, -300, -100, ['Delta -200']),
+        (False, 200, 200, ['Delta +200']),
+        (True, 200, None, ['Delta +200', 'Delta +500']),
+        (True, None, -200, ['Delta -500', 'Delta -200']),
+        (True, -200, 200, ['Delta -200', 'Delta 0', 'Delta +200']),
+    ],
+)
+async def test_gitgud_range_filtering_prefix_and_slash(
+    cog_env, is_slash, min_limit, max_limit, expected_names
+):
+    cog, ctx, bot, _ = cog_env
+    if is_slash:
+        ctx.interaction = MagicMock()
+    contests = {
+        cid: _make_contest(id=cid, name=f'Round #{cid}', start=cid * 1000)
+        for cid in range(1, 6)
+    }
+    bot.cf_cache.contest_cache.get_contest.side_effect = lambda cid: contests[cid]
+    bot.cf_cache.problem_cache.problems = [
+        _make_problem(contestId=1, name='Delta -500', rating=2500),
+        _make_problem(contestId=2, name='Delta -200', rating=2800),
+        _make_problem(contestId=3, name='Delta 0', rating=3000),
+        _make_problem(contestId=4, name='Delta +200', rating=3200),
+        _make_problem(contestId=5, name='Delta +500', rating=3500),
+    ]
+
+    with (
+        patch(
+            'tle.util.codeforces_common.resolve_handles',
+            AsyncMock(return_value=('tourist',)),
+        ),
+        patch('tle.util.codeforces_api.user.status', AsyncMock(return_value=[])),
+        patch('tle.util.codeforces_common.is_nonstandard_problem', return_value=False),
+        patch('tle.util.codeforces_common.is_contest_writer', return_value=False),
+        patch(
+            'tle.cogs.codeforces.random.randrange',
+            side_effect=[0, len(expected_names) - 1],
+        ) as randrange,
+    ):
+        await Codeforces.gitgud.callback(cog, ctx, min_limit, max_limit)
+
+    assert all(call.args == (len(expected_names),) for call in randrange.call_args_list)
+    active = await bot.user_db.check_challenge(ctx.author.id)
+    assert active[2] == expected_names[-1]
+    chosen = next(
+        p for p in bot.cf_cache.problem_cache.problems if p.name == expected_names[-1]
+    )
+    assert active[-1] == chosen.rating - 3000
+    assert not ctx.send.await_args.kwargs['embed'].fields
+
+
+async def test_upsolve_range_list_preserves_global_numbering_and_selection(cog_env):
+    cog, ctx, bot, _ = cog_env
+    contests = {
+        cid: _make_contest(id=cid, name=f'Round #{cid}', start=cid * 1000)
+        for cid in range(1, 6)
+    }
+    bot.cf_cache.contest_cache.get_contest.side_effect = lambda cid: contests[cid]
+    problems = [
+        _make_problem(contestId=5, index='A', name='P1 -400', rating=2600),
+        _make_problem(contestId=4, index='A', name='P2 +100', rating=3100),
+        _make_problem(contestId=3, index='A', name='P3 +400', rating=3400),
+        _make_problem(contestId=2, index='A', name='P4 +300', rating=3300),
+        _make_problem(contestId=1, index='A', name='P5 -100', rating=2900),
+    ]
+    bot.cf_cache.problem_cache.problems = problems
+    subs = [
+        _make_submission(_make_problem(contestId=cid, name=f'Solved {cid}'))
+        for cid in range(1, 6)
+    ]
+
+    with (
+        patch(
+            'tle.util.codeforces_common.resolve_handles',
+            AsyncMock(return_value=('tourist',)),
+        ),
+        patch('tle.util.codeforces_api.user.status', AsyncMock(return_value=subs)),
+    ):
+        # Prefix 2-arg filter: ;upsolve 100 300 -> shows global #2 and #4
+        await Codeforces.upsolve.callback(cog, ctx, '100', 300)
+        embed = ctx.send.await_args.kwargs['embed']
+        lines = embed.description.splitlines()
+        assert lines[0].startswith('2: [P2 +100]')
+        assert lines[1].startswith('4: [P4 +300]')
+        assert len(lines) == 2
+
+        # Selecting #4 directly without repeating the range picks P4 +300
+        await Codeforces.upsolve.callback(cog, ctx, '4')
+
+    active = await bot.user_db.check_challenge(ctx.author.id)
+    assert active[2] == 'P4 +300'
+    assert active[-1] == 300
+    assert not ctx.send.await_args.kwargs['embed'].fields
+
+
+async def test_upsolve_number_with_range_in_and_out_of_range(cog_env):
+    cog, ctx, bot, _ = cog_env
+    contests = {
+        cid: _make_contest(id=cid, name=f'Round #{cid}', start=cid * 1000)
+        for cid in range(1, 4)
+    }
+    bot.cf_cache.contest_cache.get_contest.side_effect = lambda cid: contests[cid]
+    problems = [
+        _make_problem(contestId=3, index='A', name='P1 -300', rating=2700),
+        _make_problem(contestId=2, index='A', name='P2 +100', rating=3100),
+        _make_problem(contestId=1, index='A', name='P3 +200', rating=3200),
+    ]
+    bot.cf_cache.problem_cache.problems = problems
+    subs = [
+        _make_submission(_make_problem(contestId=cid, name=f'Solved {cid}'))
+        for cid in range(1, 4)
+    ]
+
+    with (
+        patch(
+            'tle.util.codeforces_common.resolve_handles',
+            AsyncMock(return_value=('tourist',)),
+        ),
+        patch('tle.util.codeforces_api.user.status', AsyncMock(return_value=subs)),
+    ):
+        # #1 is outside [+100, +300] -> sends error message + filtered list separately
+        await Codeforces.upsolve.callback(cog, ctx, '1', 100, 300)
+        assert await bot.user_db.check_challenge(ctx.author.id) is None
+        err_msg, list_msg = ctx.send.await_args_list
+        assert 'Problem 1 is not in the selected delta range' in err_msg.args[0]
+        lines = list_msg.kwargs['embed'].description.splitlines()
+        assert lines[0].startswith('2: [P2 +100]')
+        assert lines[1].startswith('3: [P3 +200]')
+
+        # #3 IS inside [+100, +300] -> assigns P3 +200
+        await Codeforces.upsolve.callback(cog, ctx, '3', 100, 300)
+
+    active = await bot.user_db.check_challenge(ctx.author.id)
+    assert active[2] == 'P3 +200'
+    assert active[-1] == 200
+    assert not ctx.send.await_args.kwargs['embed'].fields
+
+
+@pytest.mark.parametrize(
+    ('is_slash', 'choice', 'min_limit', 'max_limit', 'expected_names'),
+    [
+        (False, 'random', 200, None, ['Delta +200']),
+        (False, 'random', 100, 300, ['Delta +200']),
+        (False, 'random', -300, -100, ['Delta -200']),
+        (False, 'random', 200, 200, ['Delta +200']),
+        (True, 'random', 200, None, ['Delta +200', 'Delta +500']),
+        (True, 'random', None, -200, ['Delta -500', 'Delta -200']),
+        (True, 'random', -200, 200, ['Delta -200', 'Delta 0', 'Delta +200']),
+    ],
+)
+async def test_upsolve_random_range_prefix_and_slash(
+    cog_env, is_slash, choice, min_limit, max_limit, expected_names
+):
+    cog, ctx, bot, _ = cog_env
+    if is_slash:
+        ctx.interaction = MagicMock()
+    problems = [
+        _make_problem(name='Delta -500', rating=2500),
+        _make_problem(name='Delta -200', rating=2800),
+        _make_problem(name='Delta 0', rating=3000),
+        _make_problem(name='Delta +200', rating=3200),
+        _make_problem(name='Delta +500', rating=3500),
+    ]
+    bot.cf_cache.problem_cache.problems = problems
+    participation = _make_submission(_make_problem(name='Solved'))
+
+    with (
+        patch(
+            'tle.util.codeforces_common.resolve_handles',
+            AsyncMock(return_value=('tourist',)),
+        ),
+        patch(
+            'tle.util.codeforces_api.user.status',
+            AsyncMock(return_value=[participation]),
+        ),
+        patch(
+            'tle.cogs.codeforces.random.choice', side_effect=lambda seq: seq[-1]
+        ) as choose,
+    ):
+        await Codeforces.upsolve.callback(cog, ctx, choice, min_limit, max_limit)
+
+    candidates = choose.call_args.args[0]
+    assert [p.name for p in candidates] == expected_names
+    active = await bot.user_db.check_challenge(ctx.author.id)
+    assert active[2] == expected_names[-1]
+    chosen = next(p for p in problems if p.name == expected_names[-1])
+    assert active[-1] == chosen.rating - 3000
+    assert not ctx.send.await_args.kwargs['embed'].fields
+
+
+async def test_upsolve_slash_list_and_active_challenge_with_range(cog_env):
+    cog, ctx, bot, _ = cog_env
+    ctx.interaction = MagicMock()
+    active_problem = _make_problem(name='Active problem', rating=3000)
+    await bot.user_db.new_challenge(ctx.author.id, 1000, active_problem, 0)
+    original = await bot.user_db.check_challenge(ctx.author.id)
+    problems = [
+        _make_problem(index='A', name='P1 -400', rating=2600),
+        _make_problem(index='B', name='P2 +200', rating=3200),
+        _make_problem(index='C', name='P3 +500', rating=3500),
+    ]
+    bot.cf_cache.problem_cache.problems = problems
+    participation = _make_submission(_make_problem(name='Solved'))
+
+    with (
+        patch(
+            'tle.util.codeforces_common.resolve_handles',
+            AsyncMock(return_value=('tourist',)),
+        ),
+        patch(
+            'tle.util.codeforces_api.user.status',
+            AsyncMock(return_value=[participation]),
+        ),
+    ):
+        await Codeforces.upsolve.callback(cog, ctx, 'random', 200, None)
+
+    notice, pages = ctx.send.await_args_list
+    assert 'Active problem' in notice.args[0]
+    lines = pages.kwargs['embed'].description.splitlines()
+    assert lines[0].startswith('2: [P2 +200]')
+    assert lines[1].startswith('3: [P3 +500]')
+    assert len(lines) == 2
+    assert await bot.user_db.check_challenge(ctx.author.id) == original
+
+
+@pytest.mark.parametrize(
+    ('is_slash', 'min_limit', 'max_limit', 'match'),
+    [
+        (False, 50, None, 'multiple of 100'),
+        (False, 100, 150, 'multiple of 100'),
+        (False, -600, None, 'Delta must range from -500 to 500'),
+        (False, 600, None, 'Delta must range from -500 to 500'),
+        (False, -500, 600, 'Delta must range from -500 to 500'),
+        (False, 300, 100, 'Minimum delta cannot be greater'),
+        (True, 300, 100, 'Minimum delta cannot be greater'),
+        (True, None, 600, 'Delta must range from -500 to 500'),
+        (True, -600, None, 'Delta must range from -500 to 500'),
+    ],
+)
+async def test_gitgud_and_upsolve_invalid_ranges(
+    cog_env, is_slash, min_limit, max_limit, match
+):
+    cog, ctx, _, _ = cog_env
+    if is_slash:
+        ctx.interaction = MagicMock()
+    with pytest.raises(CodeforcesCogError, match=match):
+        await Codeforces.gitgud.callback(cog, ctx, min_limit, max_limit)
+    with pytest.raises(CodeforcesCogError, match=match):
+        await Codeforces.upsolve.callback(cog, ctx, 'random', min_limit, max_limit)
+
+
+async def test_no_problems_in_selected_subrange(cog_env):
+    cog, ctx, bot, _ = cog_env
+    problem = _make_problem(name='Only 0', rating=3000)
+    bot.cf_cache.problem_cache.problems = [problem]
+    participation = _make_submission(_make_problem(name='Solved'))
+
+    with (
+        patch(
+            'tle.util.codeforces_common.resolve_handles',
+            AsyncMock(return_value=('tourist',)),
+        ),
+        patch(
+            'tle.util.codeforces_api.user.status',
+            AsyncMock(return_value=[participation]),
+        ),
+        patch('tle.util.codeforces_common.is_nonstandard_problem', return_value=False),
+        patch('tle.util.codeforces_common.is_contest_writer', return_value=False),
+    ):
+        with pytest.raises(CodeforcesCogError, match='No problem to assign'):
+            await Codeforces.gitgud.callback(cog, ctx, 200, 400)
+        with pytest.raises(CodeforcesCogError, match='Problems not found'):
+            await Codeforces.upsolve.callback(cog, ctx, 'random', 200, 400)
+
+
+def test_help_texts_reflect_delta_range_and_options():
+    assert 'min_limit' in Codeforces.gitgud.usage
+    assert 'max_limit' in Codeforces.gitgud.usage
+    assert 'random' not in Codeforces.gitgud.usage.lower()
+    assert 'random' not in Codeforces.gitgud.help.lower()
+    assert '400 rating points' not in Codeforces.gitgud.help
+    assert '-500' in Codeforces.gitgud.help
+    assert '+500' in Codeforces.gitgud.help
+    assert '89' in Codeforces.gitgud.help
+
+    assert 'min_limit' in Codeforces.upsolve.usage
+    assert 'max_limit' in Codeforces.upsolve.usage
+    assert 'random' in Codeforces.upsolve.usage
+    assert '-500' in Codeforces.upsolve.help
+    assert '+500' in Codeforces.upsolve.help
+    assert '89' in Codeforces.upsolve.help
 
 
 async def test_gitlog_preserves_historical_points(cog_env):
