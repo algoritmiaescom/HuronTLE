@@ -30,6 +30,7 @@ ALL_DIRS = tuple(
 )
 
 GITGUD_POINTS_BY_DELTA = {
+    -500: 1,
     -400: 1,
     -300: 2,
     -200: 3,
@@ -39,6 +40,7 @@ GITGUD_POINTS_BY_DELTA = {
     200: 21,
     300: 34,
     400: 55,
+    500: 89,
 }
 
 

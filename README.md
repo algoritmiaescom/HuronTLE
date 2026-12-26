@@ -8,8 +8,8 @@ Use `;help` in a server channel to browse commands. HurónTLE uses the `;` prefi
 
 | Command | Behavior |
 | --- | --- |
-| `;upsolve [number\|random]` | Lists unsolved problems from contests you entered officially, virtually, or out of competition. Use the Discord buttons to browse 10 problems per page, then select a number or use `random`. You can browse with an active challenge and start a new one after clearing it. |
-| `;gitgud [delta\|random]` | Assigns a challenge at the requested rating offset, or picks a random eligible challenge within 400 rating points of your rounded Codeforces rating. Use `;gotgud` to claim points after solving it. |
+| `;upsolve [number\|random] [min_limit [max_limit]]` | Lists unsolved problems from contests you entered officially, virtually, or out of competition within 500 rating points of your rounded Codeforces rating. Use the Discord buttons to browse 10 problems per page, then select a number or use `random`. Optionally pass `min_limit` and `max_limit` (or a single delta with `random`, or independent `min_limit`/`max_limit` in `/upsolve`) to filter by delta range; filtered lists preserve full-list numbering. You can browse with an active challenge and start a new one after clearing it. |
+| `;gitgud [min_limit [max_limit]]` | Assigns a challenge within 500 rating points of your rounded Codeforces rating by default. Pass a single delta (e.g. `;gitgud 0`) for an exact rating offset, or `min_limit` and `max_limit` for a delta range (or set `min_limit` and/or `max_limit` independently in `/gitgud`). Use `;gotgud` to claim points after solving it. |
 | `;duel challenge @member [rating]` | Starts a rated duel at a minimum default difficulty of 800, or the lower participant's rounded rating minus 400 when that is higher. Choosing a difficulty or filtering by tags also counts toward duel ratings. |
 | `;ranklist <contest_id> [+official]` | Shows contest standings for registered server members by default. For regular rounds, the table updates once virtual and out-of-competition results are available, and rating deltas apply to official participants. Use `+official` to limit the results to official participants. |
 | `;ratedvc <contest_id> @member ...` | Schedules a rated virtual for a finished public Codeforces round or Gym. Run it in the channel configured with `;set_ratedvc_channel`, then start the virtual on Codeforces. HurónTLE posts local Elo changes after the contest window when scores are available. Ratings start at 1500 and each virtual's deltas sum to zero across its participants. |
@@ -19,9 +19,9 @@ Use `;help` in a server channel to browse commands. HurónTLE uses the `;` prefi
 
 `;upsolve` and `;gitgud` skip `*special problem` entries and share the challenge scoring below. The problem rating appears in the upsolve list and is hidden in the assigned challenge.
 
-| Delta | −400 | −300 | −200 | −100 | 0 | +100 | +200 | +300 | +400 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Points | 1 | 2 | 3 | 5 | 8 | 13 | 21 | 34 | 55 |
+| Delta | −500 | −400 | −300 | −200 | −100 | 0 | +100 | +200 | +300 | +400 | +500 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Points | 1 | 1 | 2 | 3 | 5 | 8 | 13 | 21 | 34 | 55 | 89 |
 
 ## Run a separate instance with Docker
 
