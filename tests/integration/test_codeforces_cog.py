@@ -7,6 +7,7 @@ import discord
 import pytest
 
 from tle.cogs.codeforces import Codeforces, CodeforcesCogError
+from tle.util.cache import ContestNotFound
 from tle.util.codeforces_api import Contest, Member, Party, Problem, Submission, User
 from tle.util.db.user_db_conn import Gitgud
 
@@ -706,6 +707,138 @@ def test_help_texts_reflect_delta_range_and_options():
     assert '-500' in Codeforces.upsolve.help
     assert '+500' in Codeforces.upsolve.help
     assert '89' in Codeforces.upsolve.help
+
+
+# --- active_challenge ---
+
+
+class TestActiveChallenge:
+    async def test_no_active_challenge_for_self(self, cog_env):
+        cog, ctx, _, _ = cog_env
+        with pytest.raises(
+            CodeforcesCogError, match='^You do not have an active challenge$'
+        ):
+            await Codeforces.active_challenge.callback(cog, ctx)
+
+    async def test_no_active_challenge_for_other_member(self, cog_env):
+        cog, ctx, _, _ = cog_env
+        other = MagicMock(spec=discord.Member)
+        other.id = 99999
+        other.mention = '<@99999>'
+        with pytest.raises(
+            CodeforcesCogError, match='<@99999> does not have an active challenge'
+        ):
+            await Codeforces.active_challenge.callback(cog, ctx, other)
+
+    async def test_shows_challenge_with_nogud_wait_and_hidden_rating(self, cog_env):
+        cog, ctx, bot, _ = cog_env
+        ctx.author.display_name = 'Tourist'
+        problem = _make_problem(
+            contestId=1, index='C', name='Secret Problem', rating=3200
+        )
+        now = 1_700_000_000
+        issue_time = now - 3600  # 1 hour ago -> 2 hours left for ;nogud
+        await bot.user_db.new_challenge(ctx.author.id, issue_time, problem, 200)
+        original = await bot.user_db.check_challenge(ctx.author.id)
+
+        fixed_now = datetime.datetime.fromtimestamp(now)
+        with patch('tle.cogs.codeforces.datetime') as mock_dt:
+            mock_dt.datetime.now.return_value = fixed_now
+            await Codeforces.active_challenge.callback(cog, ctx)
+
+        ctx.send.assert_awaited_once()
+        message = ctx.send.await_args.args[0]
+        embed = ctx.send.await_args.kwargs['embed']
+        assert 'Tourist' in message
+        assert embed.title == 'C. Secret Problem'
+        assert embed.url == problem.url
+        assert embed.description == 'Round #1'
+
+        fields = {field.name: field.value for field in embed.fields}
+        assert fields['Assigned'] == '1 hour ago'
+        assert fields['Skip (;nogud)'] == 'Available in 2 hours'
+
+        rendered = ' '.join(
+            [message, embed.title or '', embed.description or '', *fields.values()]
+        )
+        assert '3200' not in rendered
+        assert '200' not in rendered
+        assert 'Rating' not in fields
+        assert await bot.user_db.check_challenge(ctx.author.id) == original
+
+    async def test_shows_nogud_available_now(self, cog_env):
+        cog, ctx, bot, _ = cog_env
+        ctx.author.display_name = 'Tourist'
+        problem = _make_problem(
+            contestId=1, index='B', name='Older Problem', rating=3100
+        )
+        now = 1_700_000_000
+        issue_time = now - 4 * 3600  # 4 hours ago -> ;nogud available now
+        await bot.user_db.new_challenge(ctx.author.id, issue_time, problem, 100)
+
+        fixed_now = datetime.datetime.fromtimestamp(now)
+        with patch('tle.cogs.codeforces.datetime') as mock_dt:
+            mock_dt.datetime.now.return_value = fixed_now
+            await Codeforces.active_challenge.callback(cog, ctx)
+
+        embed = ctx.send.await_args.kwargs['embed']
+        fields = {field.name: field.value for field in embed.fields}
+        assert fields['Assigned'] == '4 hours ago'
+        assert fields['Skip (;nogud)'] == 'Available now'
+
+    async def test_checks_other_member_and_escapes_mentions(self, cog_env):
+        cog, ctx, bot, _ = cog_env
+        other = MagicMock(spec=discord.Member)
+        other.id = 99999
+        other.display_name = '@everyone'
+        other.mention = '<@99999>'
+        problem = _make_problem(
+            contestId=1, index='A', name='Friend Problem', rating=2800
+        )
+        now = 1_700_000_000
+        await bot.user_db.new_challenge(other.id, now - 1800, problem, -200)
+        original = await bot.user_db.check_challenge(other.id)
+
+        fixed_now = datetime.datetime.fromtimestamp(now)
+        with patch('tle.cogs.codeforces.datetime') as mock_dt:
+            mock_dt.datetime.now.return_value = fixed_now
+            await Codeforces.active_challenge.callback(cog, ctx, other)
+
+        message = ctx.send.await_args.args[0]
+        embed = ctx.send.await_args.kwargs['embed']
+        assert '@everyone' not in message
+        assert embed.title == 'A. Friend Problem'
+        assert embed.url == problem.url
+        fields = {field.name: field.value for field in embed.fields}
+        assert fields['Assigned'] == '30 minutes ago'
+        assert fields['Skip (;nogud)'] == 'Available in 2 hours 30 minutes'
+        assert await bot.user_db.check_challenge(other.id) == original
+
+    async def test_handles_missing_contest_in_cache(self, cog_env):
+        cog, ctx, bot, _ = cog_env
+        ctx.author.display_name = 'Tourist'
+        bot.cf_cache.contest_cache.get_contest.side_effect = ContestNotFound(999)
+        problem = _make_problem(
+            contestId=999, index='D', name='Uncached Contest', rating=3000
+        )
+        now = 1_700_000_000
+        await bot.user_db.new_challenge(ctx.author.id, now - 60, problem, 0)
+
+        fixed_now = datetime.datetime.fromtimestamp(now)
+        with patch('tle.cogs.codeforces.datetime') as mock_dt:
+            mock_dt.datetime.now.return_value = fixed_now
+            await Codeforces.active_challenge.callback(cog, ctx)
+
+        embed = ctx.send.await_args.kwargs['embed']
+        assert embed.title == 'D. Uncached Contest'
+        assert embed.url == problem.url
+        assert embed.description is None
+
+    def test_help_and_slash_command_metadata(self):
+        assert Codeforces.active_challenge.app_command is not None
+        assert 'member' in Codeforces.active_challenge.usage
+        assert ';nogud' in Codeforces.active_challenge.help
+        assert 'rating hidden' in Codeforces.active_challenge.help.lower()
 
 
 async def test_gitlog_preserves_historical_points(cog_env):
