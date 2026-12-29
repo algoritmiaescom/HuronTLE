@@ -231,7 +231,7 @@ async def test_upsolve_pages_and_selection(cog_env, problem_count):
     assert active[2] == f'Problem {problem_count}'
 
 
-@pytest.mark.parametrize('choice', [None, '1', 'random'])
+@pytest.mark.parametrize('choice', [None, '1', 'random', 'lowest', 'highest'])
 async def test_upsolve_shows_pages_with_an_active_challenge(cog_env, choice):
     cog, ctx, bot, _ = cog_env
     active_problem = _make_problem(name='Active problem', rating=3000)
@@ -663,8 +663,126 @@ async def test_gitgud_and_upsolve_invalid_ranges(
         ctx.interaction = MagicMock()
     with pytest.raises(CodeforcesCogError, match=match):
         await Codeforces.gitgud.callback(cog, ctx, min_limit, max_limit)
-    with pytest.raises(CodeforcesCogError, match=match):
-        await Codeforces.upsolve.callback(cog, ctx, 'random', min_limit, max_limit)
+    for choice in ('random', 'lowest', 'highest'):
+        with pytest.raises(CodeforcesCogError, match=match):
+            await Codeforces.upsolve.callback(cog, ctx, choice, min_limit, max_limit)
+
+
+@pytest.mark.parametrize(
+    ('choice', 'expected_names', 'expected_delta'),
+    [
+        ('LOWEST', ['Low 1', 'Low 2'], -400),
+        ('HIGHEST', ['High 1', 'High 2'], 400),
+    ],
+)
+async def test_upsolve_lowest_and_highest_pick_randomly_among_extremes(
+    cog_env, choice, expected_names, expected_delta
+):
+    cog, ctx, bot, _ = cog_env
+    problems = [
+        _make_problem(name='Low 1', rating=2600),
+        _make_problem(name='Low 2', rating=2600),
+        _make_problem(name='Middle', rating=3000),
+        _make_problem(name='High 1', rating=3400),
+        _make_problem(name='High 2', rating=3400),
+        _make_problem(name='Solved low', rating=2500),
+        _make_problem(name='Solved high', rating=3500),
+        _make_problem(name='Too easy', rating=2400),
+        _make_problem(name='Too hard', rating=3600),
+        _make_problem(name='Special low', rating=2500, tags=['*special problem']),
+        _make_problem(contestId=2, name='Other contest high', rating=3500),
+    ]
+    bot.cf_cache.problem_cache.problems = problems
+    subs = [
+        _make_submission(_make_problem(name='Solved low', rating=2500)),
+        _make_submission(_make_problem(name='Solved high', rating=3500)),
+    ]
+
+    with (
+        patch(
+            'tle.util.codeforces_common.resolve_handles',
+            AsyncMock(return_value=('tourist',)),
+        ),
+        patch('tle.util.codeforces_api.user.status', AsyncMock(return_value=subs)),
+        patch(
+            'tle.cogs.codeforces.random.choice', side_effect=lambda seq: seq[-1]
+        ) as choose,
+    ):
+        await Codeforces.upsolve.callback(cog, ctx, choice)
+
+    candidates = choose.call_args.args[0]
+    assert [p.name for p in candidates] == expected_names
+    active = await bot.user_db.check_challenge(ctx.author.id)
+    assert active[2] == expected_names[-1]
+    assert active[-1] == expected_delta
+    assert not ctx.send.await_args.kwargs['embed'].fields
+
+
+@pytest.mark.parametrize(
+    (
+        'is_slash',
+        'choice',
+        'min_limit',
+        'max_limit',
+        'expected_names',
+        'expected_delta',
+    ),
+    [
+        (False, 'lowest', -200, 300, ['D -200 A', 'D -200 B'], -200),
+        (False, 'highest', -300, 200, ['D +200 A', 'D +200 B'], 200),
+        (False, 'lowest', 0, None, ['D 0'], 0),
+        (True, 'lowest', 0, None, ['D 0'], 0),
+        (True, 'highest', None, 200, ['D +200 A', 'D +200 B'], 200),
+    ],
+)
+async def test_upsolve_lowest_and_highest_with_delta_ranges(
+    cog_env, is_slash, choice, min_limit, max_limit, expected_names, expected_delta
+):
+    cog, ctx, bot, _ = cog_env
+    if is_slash:
+        ctx.interaction = MagicMock()
+    problems = [
+        _make_problem(name='D -400', rating=2600),
+        _make_problem(name='D -200 A', rating=2800),
+        _make_problem(name='D -200 B', rating=2800),
+        _make_problem(name='D 0', rating=3000),
+        _make_problem(name='D +200 A', rating=3200),
+        _make_problem(name='D +200 B', rating=3200),
+        _make_problem(name='D +400', rating=3400),
+    ]
+    bot.cf_cache.problem_cache.problems = problems
+    participation = _make_submission(_make_problem(name='Solved'))
+
+    with (
+        patch(
+            'tle.util.codeforces_common.resolve_handles',
+            AsyncMock(return_value=('tourist',)),
+        ),
+        patch(
+            'tle.util.codeforces_api.user.status',
+            AsyncMock(return_value=[participation]),
+        ),
+        patch(
+            'tle.cogs.codeforces.random.choice', side_effect=lambda seq: seq[0]
+        ) as choose,
+    ):
+        await Codeforces.upsolve.callback(cog, ctx, choice, min_limit, max_limit)
+
+    candidates = choose.call_args.args[0]
+    assert [p.name for p in candidates] == expected_names
+    active = await bot.user_db.check_challenge(ctx.author.id)
+    assert active[2] == expected_names[0]
+    assert active[-1] == expected_delta
+    assert not ctx.send.await_args.kwargs['embed'].fields
+
+
+async def test_upsolve_invalid_choice_raises(cog_env):
+    cog, ctx, _, _ = cog_env
+    with pytest.raises(
+        CodeforcesCogError,
+        match='Choose a problem number or use random, lowest, or highest.',
+    ):
+        await Codeforces.upsolve.callback(cog, ctx, 'invalid')
 
 
 async def test_no_problems_in_selected_subrange(cog_env):
@@ -687,8 +805,9 @@ async def test_no_problems_in_selected_subrange(cog_env):
     ):
         with pytest.raises(CodeforcesCogError, match='No problem to assign'):
             await Codeforces.gitgud.callback(cog, ctx, 200, 400)
-        with pytest.raises(CodeforcesCogError, match='Problems not found'):
-            await Codeforces.upsolve.callback(cog, ctx, 'random', 200, 400)
+        for choice in ('random', 'lowest', 'highest'):
+            with pytest.raises(CodeforcesCogError, match='Problems not found'):
+                await Codeforces.upsolve.callback(cog, ctx, choice, 200, 400)
 
 
 def test_help_texts_reflect_delta_range_and_options():
@@ -704,6 +823,10 @@ def test_help_texts_reflect_delta_range_and_options():
     assert 'min_limit' in Codeforces.upsolve.usage
     assert 'max_limit' in Codeforces.upsolve.usage
     assert 'random' in Codeforces.upsolve.usage
+    assert 'lowest' in Codeforces.upsolve.usage
+    assert 'highest' in Codeforces.upsolve.usage
+    assert 'lowest' in Codeforces.upsolve.help
+    assert 'highest' in Codeforces.upsolve.help
     assert '-500' in Codeforces.upsolve.help
     assert '+500' in Codeforces.upsolve.help
     assert '89' in Codeforces.upsolve.help
