@@ -501,6 +501,55 @@ class Codeforces(commands.Cog):
         problem = problems[choice]
         await self._gitgud(ctx, handle, problem, problem.rating - rating)
 
+    @commands.hybrid_command(
+        brief='Show active gitgud challenge',
+        usage='[member]',
+        help=(
+            "Show your active gitgud challenge (or another member's) without "
+            'assigning, claiming, or skipping it.\n'
+            'Displays the problem link (with rating hidden), how long ago it was '
+            'assigned, and when ;nogud becomes available.'
+        ),
+    )
+    async def active_challenge(
+        self, ctx: commands.Context, member: discord.Member | None = None
+    ) -> None:
+        target = member or ctx.author
+        active = await self.bot.user_db.check_challenge(target.id)
+        if not active:
+            if target.id == ctx.author.id:
+                raise CodeforcesCogError('You do not have an active challenge')
+            raise CodeforcesCogError(
+                f'{target.mention} does not have an active challenge'
+            )
+
+        _, issue_time, name, contest_id, index, _ = active
+        url = f'{cf.CONTEST_BASE_URL}{contest_id}/problem/{index}'
+        try:
+            contest_name = self.bot.cf_cache.contest_cache.get_contest(contest_id).name
+        except ContestNotFound:
+            contest_name = None
+
+        now = int(datetime.datetime.now().timestamp())
+        elapsed = max(0, now - issue_time)
+        assigned_ago = f'{cf_common.pretty_time_format(elapsed)} ago'
+
+        if now - issue_time < _GITGUD_NO_SKIP_TIME:
+            skip_time = cf_common.pretty_time_format(
+                issue_time + _GITGUD_NO_SKIP_TIME - now
+            )
+            nogud_status = f'Available in {skip_time}'
+        else:
+            nogud_status = 'Available now'
+
+        title = f'{index}. {name}'
+        embed = discord.Embed(title=title, url=url, description=contest_name)
+        embed.add_field(name='Assigned', value=assigned_ago, inline=True)
+        embed.add_field(name='Skip (;nogud)', value=nogud_status, inline=True)
+
+        display_name = discord.utils.escape_mentions(target.display_name)
+        await ctx.send(f'Active challenge for `{display_name}`', embed=embed)
+
     @commands.hybrid_command(brief='Print user gitgud history')
     async def gitlog(
         self, ctx: commands.Context, member: discord.Member | None = None
