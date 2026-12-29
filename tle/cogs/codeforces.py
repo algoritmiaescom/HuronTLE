@@ -139,16 +139,18 @@ class Codeforces(commands.Cog):
 
     @commands.hybrid_command(
         brief='Upsolve a problem',
-        usage='[number|random] [min_limit [max_limit]]',
+        usage='[number|random|lowest|highest] [min_limit [max_limit]]',
         help=(
             'Request an unsolved problem from a contest you participated in.\n'
-            'Choose a number from the list or use random to assign any eligible '
-            f'problem within {_format_delta(_GITGUD_MIN_DELTA)} to '
-            f'{_format_delta(_GITGUD_MAX_DELTA)} rating points.\n'
+            'Choose a number from the list, use random for any eligible problem '
+            f'within {_format_delta(_GITGUD_MIN_DELTA)} to '
+            f'{_format_delta(_GITGUD_MAX_DELTA)} rating points, or use lowest / '
+            'highest to pick randomly among the lowest- or highest-rated '
+            'eligible problems.\n'
             'Optionally filter by delta range: pass min_limit and max_limit '
-            '(or a single delta with random) with the prefix command, or set '
-            'min_limit and/or max_limit independently in the slash command.\n'
-            + _GITGUD_SCORING_HELP
+            '(or a single delta with random/lowest/highest) with the prefix '
+            'command, or set min_limit and/or max_limit independently in the '
+            'slash command.\n' + _GITGUD_SCORING_HELP
         ),
     )
     @cf_common.user_guard(group='gitgud')
@@ -159,18 +161,21 @@ class Codeforces(commands.Cog):
         min_limit: int | None = None,
         max_limit: int | None = None,
     ) -> None:
-        pick_random = choice is not None and choice.casefold() == 'random'
+        choice_mode = choice.casefold() if choice is not None else None
+        auto_pick_mode = (
+            choice_mode if choice_mode in ('random', 'lowest', 'highest') else None
+        )
         position: int | None = None
         has_range_filter = min_limit is not None or max_limit is not None
 
-        if pick_random or choice is None:
+        if auto_pick_mode is not None or choice is None:
             lower, upper = self._resolve_delta_range(ctx, min_limit, max_limit)
         else:
             try:
                 first_int = int(choice)
             except ValueError as error:
                 raise CodeforcesCogError(
-                    'Choose a problem number or use random.'
+                    'Choose a problem number or use random, lowest, or highest.'
                 ) from error
 
             if ctx.interaction is None and min_limit is not None and max_limit is None:
@@ -223,8 +228,19 @@ class Codeforces(commands.Cog):
         if not indexed_problems:
             raise CodeforcesCogError('Problems not found within the search parameters')
 
-        if pick_random and active_message is None:
-            problem = random.choice([prob for _, prob in indexed_problems])
+        if auto_pick_mode is not None and active_message is None:
+            candidates = [prob for _, prob in indexed_problems]
+            if auto_pick_mode == 'lowest':
+                target_rating = min(prob.rating for prob in candidates)
+                candidates = [
+                    prob for prob in candidates if prob.rating == target_rating
+                ]
+            elif auto_pick_mode == 'highest':
+                target_rating = max(prob.rating for prob in candidates)
+                candidates = [
+                    prob for prob in candidates if prob.rating == target_rating
+                ]
+            problem = random.choice(candidates)
             await self._gitgud(ctx, handle, problem, problem.rating - rating)
             return
 
