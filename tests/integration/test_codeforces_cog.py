@@ -987,6 +987,25 @@ async def test_gitlog_preserves_historical_points(cog_env):
     assert old_line.endswith('[+23]')
 
 
+async def test_force_nogud_without_active_challenge(cog_env):
+    cog, ctx, _, _ = cog_env
+    member = MagicMock(spec=discord.Member)
+    member.id = 67890
+    member.mention = '<@67890>'
+    with pytest.raises(CodeforcesCogError, match='no active challenge'):
+        await Codeforces._nogud.callback(cog, ctx, member)
+
+
+async def test_force_nogud_skips_active_challenge(cog_env):
+    cog, ctx, bot, problems = cog_env
+    member = MagicMock(spec=discord.Member)
+    member.id = 67890
+    await bot.user_db.new_challenge(member.id, 1000, problems[0], 0)
+    await Codeforces._nogud.callback(cog, ctx, member)
+    ctx.send.assert_awaited_once_with('Challenge skip forced.')
+    assert await bot.user_db.check_challenge(member.id) is None
+
+
 # --- gimme ---
 
 

@@ -666,6 +666,8 @@ class Codeforces(commands.Cog):
     @commands.has_any_role(constants.TLE_ADMIN, constants.TLE_MODERATOR)
     async def _nogud(self, ctx: commands.Context, member: discord.Member) -> None:
         active = await self.bot.user_db.check_challenge(member.id)
+        if active is None:
+            raise CodeforcesCogError(f'{member.mention} has no active challenge.')
         rc = await self.bot.user_db.skip_challenge(
             member.id, active[0], Gitgud.FORCED_NOGUD
         )
