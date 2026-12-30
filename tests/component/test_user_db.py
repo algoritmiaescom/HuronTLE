@@ -245,6 +245,41 @@ class TestChallenge:
         assert len(log) >= 1
 
 
+class TestUserPool:
+    async def test_add_get_remove_and_replace_pool(self, user_db, make_problem):
+        p1 = make_problem(name='Pool Problem 1', contestId=1, index='A')
+        p2 = make_problem(name='Pool Problem 2', contestId=2, index='B')
+        p3 = make_problem(name='Pool Problem 3', contestId=3, index='C')
+
+        assert await user_db.get_pool('user1') == []
+
+        await user_db.add_to_pool('user1', [p1, p2, p1])
+        await user_db.add_to_pool('user2', [p3])
+
+        user1_rows = await user_db.get_pool('user1')
+        assert {row.problem_name for row in user1_rows} == {
+            'Pool Problem 1',
+            'Pool Problem 2',
+        }
+        assert {row.problem_name for row in await user_db.get_pool('user2')} == {
+            'Pool Problem 3'
+        }
+
+        await user_db.remove_from_pool('user1', ['Pool Problem 1'])
+        assert [row.problem_name for row in await user_db.get_pool('user1')] == [
+            'Pool Problem 2'
+        ]
+
+        await user_db.replace_pool('user1', [p3])
+        assert [row.problem_name for row in await user_db.get_pool('user1')] == [
+            'Pool Problem 3'
+        ]
+        # Other users are untouched
+        assert [row.problem_name for row in await user_db.get_pool('user2')] == [
+            'Pool Problem 3'
+        ]
+
+
 class TestDuel:
     async def test_register_and_is_duelist(self, user_db):
         await user_db.register_duelist(1)
