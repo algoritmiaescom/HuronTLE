@@ -1,6 +1,7 @@
 """Component tests for tle.util.db.user_db_conn — async in-memory aiosqlite."""
 
 import asyncio
+import threading
 
 import pytest
 
@@ -356,6 +357,55 @@ class TestUserPool:
         rows = await user_db.get_pool('user1')
         assert {r.problem_name for r in rows} == {'Original 1', 'Original 2'}
         assert await user_db.get_handle(222, 1) == 'benq'
+
+    async def test_cancel_while_begin_queued_leaves_connection_clean(
+        self, user_db, make_problem
+    ):
+        original = [make_problem(name='Original 1', contestId=1, index='A')]
+        cancelled_replacement = [
+            make_problem(name='Cancelled 1', contestId=2, index='A')
+        ]
+        next_replacement = [make_problem(name='Next 1', contestId=3, index='A')]
+        await user_db.add_to_pool('user1', original)
+
+        worker_entered = threading.Event()
+        release_worker = threading.Event()
+
+        def block_worker():
+            worker_entered.set()
+            release_worker.wait(timeout=5)
+
+        blocker_task = asyncio.create_task(user_db.conn._execute(block_worker))
+        while not worker_entered.is_set():
+            await asyncio.sleep(0.005)
+
+        # Enqueue BEGIN IMMEDIATE behind block_worker, then cancel before it runs
+        replace_task = asyncio.create_task(
+            user_db.replace_pool('user1', cancelled_replacement)
+        )
+        await asyncio.sleep(0.01)
+        assert not user_db.conn.in_transaction
+        replace_task.cancel()
+
+        # Give the cancelled task a turn to enqueue rollback while still holding lock
+        await asyncio.sleep(0.01)
+        assert user_db._tx_lock.locked()
+
+        # Release the worker thread so queued BEGIN IMMEDIATE + rollback complete
+        release_worker.set()
+        await blocker_task
+        with pytest.raises(asyncio.CancelledError):
+            await replace_task
+
+        assert not user_db._tx_lock.locked()
+        assert not user_db.conn.in_transaction
+        assert [r.problem_name for r in await user_db.get_pool('user1')] == [
+            'Original 1'
+        ]
+
+        # Subsequent replacement must succeed without open-transaction errors
+        await user_db.replace_pool('user1', next_replacement)
+        assert [r.problem_name for r in await user_db.get_pool('user1')] == ['Next 1']
 
 
 class TestDuel:

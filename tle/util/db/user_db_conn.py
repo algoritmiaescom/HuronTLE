@@ -118,6 +118,22 @@ class UserDbConn:
         self._tx_lock = asyncio.Lock()
         self._tx_owner: asyncio.Task[Any] | None = None
 
+    async def _rollback_safely(self) -> None:
+        if self._conn is None:
+            return
+        rollback_task = asyncio.ensure_future(self._conn.rollback())
+        cancelled = False
+        while True:
+            try:
+                await asyncio.shield(rollback_task)
+                break
+            except asyncio.CancelledError:
+                cancelled = True
+            except ValueError:
+                return
+        if cancelled:
+            raise asyncio.CancelledError
+
     @asynccontextmanager
     async def _write_lock(self) -> AsyncIterator[None]:
         current = asyncio.current_task()
@@ -129,8 +145,7 @@ class UserDbConn:
             try:
                 yield
             except BaseException:
-                if self._conn is not None and self._conn.in_transaction:
-                    await self._conn.rollback()
+                await self._rollback_safely()
                 raise
             finally:
                 self._tx_owner = None
@@ -654,7 +669,7 @@ class UserDbConn:
             await self.conn.commit()
             return rc
         except BaseException:
-            await self.conn.rollback()
+            await self._rollback_safely()
             raise
 
     @_serialized_write
@@ -690,7 +705,7 @@ class UserDbConn:
             await self.conn.commit()
             return rc
         except BaseException:
-            await self.conn.rollback()
+            await self._rollback_safely()
             raise
 
     @_serialized_write
