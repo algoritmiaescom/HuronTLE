@@ -437,19 +437,26 @@ class Codeforces(commands.Cog):
         submissions = await cf.user.status(handle=handle)
         solved_ok = {sub.problem.name for sub in submissions if sub.verdict == 'OK'}
         attempted = {sub.problem.name for sub in submissions}
-        existing_pool = await self._load_clean_pool(user_id, solved_ok)
+
+        existing_rows = await self.bot.user_db.get_pool(user_id)
+        solved_in_pool = [
+            row.problem_name for row in existing_rows if row.problem_name in solved_ok
+        ]
+        unsolved_rows = [
+            row for row in existing_rows if row.problem_name not in solved_ok
+        ]
 
         if not replace:
-            remaining_capacity = _POOL_MAX_SIZE - len(existing_pool)
+            remaining_capacity = _POOL_MAX_SIZE - len(unsolved_rows)
             if count > remaining_capacity:
                 raise CodeforcesCogError(
-                    f'Pool currently has {len(existing_pool)}/{_POOL_MAX_SIZE} '
+                    f'Pool currently has {len(unsolved_rows)}/{_POOL_MAX_SIZE} '
                     f'problems; you can add at most {remaining_capacity} more '
                     '(or set replace to true).'
                 )
 
         excluded_names: set[str] = (
-            set() if replace else {prob.name for prob in existing_pool}
+            set() if replace else {row.problem_name for row in unsolved_rows}
         )
         contests = {
             sub.contestId
@@ -511,12 +518,23 @@ class Codeforces(commands.Cog):
 
         if replace:
             await self.bot.user_db.replace_pool(user_id, selected)
-            final_pool = selected
+            final_pool_size = len(selected)
+            cached_final_probs = selected
         else:
-            await self.bot.user_db.add_to_pool(user_id, selected)
-            final_pool = existing_pool + selected
+            await self.bot.user_db.update_pool(user_id, solved_in_pool, selected)
+            final_pool_size = len(unsolved_rows) + len(selected)
+            problem_by_name = self.bot.cf_cache.problem_cache.problem_by_name
+            existing_cached = [
+                prob
+                for row in unsolved_rows
+                if (prob := problem_by_name.get(row.problem_name)) is not None
+                and prob.rating is not None
+            ]
+            cached_final_probs = existing_cached + selected
 
-        ratings = [prob.rating for prob in final_pool if prob.rating is not None]
+        ratings = [
+            prob.rating for prob in cached_final_probs if prob.rating is not None
+        ]
         min_rating, max_rating = min(ratings), max(ratings)
         rating_range = (
             str(min_rating)
@@ -548,7 +566,7 @@ class Codeforces(commands.Cog):
         )
         embed.add_field(
             name='Current pool size',
-            value=f'{len(final_pool)} / {_POOL_MAX_SIZE}',
+            value=f'{final_pool_size} / {_POOL_MAX_SIZE}',
             inline=True,
         )
         embed.add_field(

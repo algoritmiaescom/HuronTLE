@@ -1,5 +1,7 @@
 """Component tests for tle.util.db.user_db_conn — async in-memory aiosqlite."""
 
+import asyncio
+
 import pytest
 
 from tle.util.db.user_db_conn import (
@@ -278,6 +280,36 @@ class TestUserPool:
         assert [row.problem_name for row in await user_db.get_pool('user2')] == [
             'Pool Problem 3'
         ]
+
+    async def test_update_pool_removes_and_adds_atomically(self, user_db, make_problem):
+        p1 = make_problem(name='Solved Old', contestId=1, index='A')
+        p2 = make_problem(name='Unsolved Old', contestId=1, index='B')
+        p3 = make_problem(name='Brand New', contestId=2, index='A')
+        await user_db.add_to_pool('user1', [p1, p2])
+
+        await user_db.update_pool('user1', ['Solved Old'], [p3])
+        assert {row.problem_name for row in await user_db.get_pool('user1')} == {
+            'Unsolved Old',
+            'Brand New',
+        }
+
+    async def test_concurrent_replace_pool_different_users(self, user_db, make_problem):
+        users = [f'user{i}' for i in range(5)]
+        per_user_problems = {
+            u: [
+                make_problem(name=f'{u}-P{j}', contestId=i + 1, index=str(j))
+                for j in range(1, 6)
+            ]
+            for i, u in enumerate(users)
+        }
+        await asyncio.gather(
+            *(user_db.replace_pool(u, per_user_problems[u]) for u in users)
+        )
+        for u in users:
+            rows = await user_db.get_pool(u)
+            assert {r.problem_name for r in rows} == {
+                p.name for p in per_user_problems[u]
+            }
 
 
 class TestDuel:

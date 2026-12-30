@@ -1,4 +1,5 @@
 # mypy: disable-error-code="no-any-return"
+import asyncio
 from collections import namedtuple
 from collections.abc import Callable, Sequence
 from enum import IntEnum
@@ -98,6 +99,7 @@ class UserDbConn:
     def __init__(self, dbfile: str) -> None:
         self.db_file = dbfile
         self._conn: aiosqlite.Connection | None = None
+        self._tx_lock = asyncio.Lock()
 
     @property
     def conn(self) -> aiosqlite.Connection:
@@ -588,9 +590,10 @@ class UserDbConn:
             VALUES (?, ?, ?, ?)
         """
         rows = [(user_id, prob.name, prob.contestId, prob.index) for prob in problems]
-        cursor = await self.conn.executemany(query, rows)
-        await self.conn.commit()
-        return cursor.rowcount
+        async with self._tx_lock:
+            cursor = await self.conn.executemany(query, rows)
+            await self.conn.commit()
+            return cursor.rowcount
 
     async def replace_pool(self, user_id: int | str, problems: Sequence[Any]) -> int:
         delete_query = 'DELETE FROM user_pool WHERE user_id = ?'
@@ -600,18 +603,55 @@ class UserDbConn:
             VALUES (?, ?, ?, ?)
         """
         rows = [(user_id, prob.name, prob.contestId, prob.index) for prob in problems]
-        await self.conn.execute('BEGIN IMMEDIATE')
-        try:
-            await self.conn.execute(delete_query, (user_id,))
-            rc = 0
-            if rows:
-                cursor = await self.conn.executemany(insert_query, rows)
-                rc = cursor.rowcount
-            await self.conn.commit()
-            return rc
-        except BaseException:
-            await self.conn.rollback()
-            raise
+        async with self._tx_lock:
+            await self.conn.execute('BEGIN IMMEDIATE')
+            try:
+                await self.conn.execute(delete_query, (user_id,))
+                rc = 0
+                if rows:
+                    cursor = await self.conn.executemany(insert_query, rows)
+                    rc = cursor.rowcount
+                await self.conn.commit()
+                return rc
+            except BaseException:
+                await self.conn.rollback()
+                raise
+
+    async def update_pool(
+        self,
+        user_id: int | str,
+        remove_names: Sequence[str],
+        add_problems: Sequence[Any],
+    ) -> int:
+        if not remove_names and not add_problems:
+            return 0
+        insert_query = """
+            INSERT OR IGNORE INTO user_pool
+            (user_id, problem_name, contest_id, p_index)
+            VALUES (?, ?, ?, ?)
+        """
+        rows = [
+            (user_id, prob.name, prob.contestId, prob.index) for prob in add_problems
+        ]
+        async with self._tx_lock:
+            await self.conn.execute('BEGIN IMMEDIATE')
+            try:
+                if remove_names:
+                    placeholders = ', '.join(['?'] * len(remove_names))
+                    await self.conn.execute(
+                        f'DELETE FROM user_pool WHERE user_id = ? '
+                        f'AND problem_name IN ({placeholders})',
+                        (user_id, *remove_names),
+                    )
+                rc = 0
+                if rows:
+                    cursor = await self.conn.executemany(insert_query, rows)
+                    rc = cursor.rowcount
+                await self.conn.commit()
+                return rc
+            except BaseException:
+                await self.conn.rollback()
+                raise
 
     async def remove_from_pool(
         self, user_id: int | str, problem_names: Sequence[str]
@@ -623,9 +663,10 @@ class UserDbConn:
             DELETE FROM user_pool
             WHERE user_id = ? AND problem_name IN ({placeholders})
         """
-        cursor = await self.conn.execute(query, (user_id, *problem_names))
-        await self.conn.commit()
-        return cursor.rowcount
+        async with self._tx_lock:
+            cursor = await self.conn.execute(query, (user_id, *problem_names))
+            await self.conn.commit()
+            return cursor.rowcount
 
     async def cache_cf_user(self, user: Any) -> int:
         query = """

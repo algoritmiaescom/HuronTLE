@@ -1236,6 +1236,39 @@ class TestPoolAndFillpool:
         rows = await bot.user_db.get_pool(ctx.author.id)
         assert [r.problem_name for r in rows] == ['Keep Me']
 
+    async def test_fillpool_zero_found_with_replace_true_preserves_solved_rows(
+        self, cog_env
+    ):
+        cog, ctx, bot, _ = cog_env
+        solved_in_pool = _make_problem(
+            contestId=1, index='A', name='Solved In Pool', rating=3000
+        )
+        bot.cf_cache.problem_cache.problems = [solved_in_pool]
+        bot.cf_cache.problem_cache.problem_by_name = {
+            solved_in_pool.name: solved_in_pool
+        }
+        await bot.user_db.add_to_pool(ctx.author.id, [solved_in_pool])
+
+        with (
+            patch(
+                'tle.util.codeforces_common.resolve_handles',
+                AsyncMock(return_value=('tourist',)),
+            ),
+            patch(
+                'tle.util.codeforces_api.user.status',
+                AsyncMock(return_value=[_make_submission(solved_in_pool, 'OK')]),
+            ),
+            patch(
+                'tle.util.codeforces_common.is_nonstandard_problem', return_value=False
+            ),
+            patch('tle.util.codeforces_common.is_contest_writer', return_value=False),
+        ):
+            with pytest.raises(CodeforcesCogError, match='No eligible problems found'):
+                await Codeforces.fillpool.callback(cog, ctx, 5, 0, True, 500, 500)
+
+        rows = await bot.user_db.get_pool(ctx.author.id)
+        assert [r.problem_name for r in rows] == ['Solved In Pool']
+
     async def test_fillpool_enforces_max_total_pool_size_100(self, cog_env):
         cog, ctx, bot, _ = cog_env
         existing = [
@@ -1255,6 +1288,34 @@ class TestPoolAndFillpool:
         ):
             with pytest.raises(CodeforcesCogError, match='at most 5 more'):
                 await Codeforces.fillpool.callback(cog, ctx, 10, 0, False)
+
+    async def test_fillpool_cap_counts_uncached_db_rows(self, cog_env):
+        cog, ctx, bot, _ = cog_env
+        uncached_existing = [
+            _make_problem(contestId=1, index=str(i), name=f'Missing {i}', rating=3000)
+            for i in range(1, 101)
+        ]
+        extra = _make_problem(contestId=2, index='A', name='Extra Problem', rating=3000)
+        # Stored in DB, but absent from problem_cache.problem_by_name
+        await bot.user_db.add_to_pool(ctx.author.id, uncached_existing)
+        bot.cf_cache.problem_cache.problems = [extra]
+        bot.cf_cache.problem_cache.problem_by_name = {extra.name: extra}
+
+        with (
+            patch(
+                'tle.util.codeforces_common.resolve_handles',
+                AsyncMock(return_value=('tourist',)),
+            ),
+            patch('tle.util.codeforces_api.user.status', AsyncMock(return_value=[])),
+            patch(
+                'tle.util.codeforces_common.is_nonstandard_problem', return_value=False
+            ),
+            patch('tle.util.codeforces_common.is_contest_writer', return_value=False),
+        ):
+            with pytest.raises(CodeforcesCogError, match='at most 0 more'):
+                await Codeforces.fillpool.callback(cog, ctx, 1, 0, False)
+
+        assert len(await bot.user_db.get_pool(ctx.author.id)) == 100
 
     @pytest.mark.parametrize(
         ('count', 'upsolve_pct', 'match'),
