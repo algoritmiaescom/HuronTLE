@@ -53,58 +53,88 @@ _POOL_MIN_COUNT = 1
 _POOL_MAX_SIZE = 100
 _POOL_DEFAULT_COUNT = 10
 _POOL_DEFAULT_UPSOLVE_PCT = 0
-_TRUTHY_STRINGS = frozenset({'y', 'yes', 't', 'true', 'on', '1', 'si', 'sí', 's'})
-_FALSY_STRINGS = frozenset({'n', 'no', 'f', 'false', 'off', '0'})
 
 
 class CodeforcesCogError(commands.CommandError):
     pass
 
 
-def _parse_bool_input(value: str) -> bool:
-    normalized = value.strip().casefold()
-    if normalized in _TRUTHY_STRINGS:
-        return True
-    if normalized in _FALSY_STRINGS:
-        return False
-    raise CodeforcesCogError('Replace must be yes/no or true/false.')
-
-
 class FillPoolModal(discord.ui.Modal, title='Fill Problem Pool'):
-    count_input: discord.ui.TextInput['FillPoolModal'] = discord.ui.TextInput(
-        label=f'Problems to add ({_POOL_MIN_COUNT}-{_POOL_MAX_SIZE})',
-        default=str(_POOL_DEFAULT_COUNT),
-        placeholder=str(_POOL_DEFAULT_COUNT),
-        required=False,
-        max_length=4,
+    count_input: discord.ui.Label['FillPoolModal'] = discord.ui.Label(
+        text=f'Problems to add ({_POOL_MIN_COUNT}-{_POOL_MAX_SIZE})',
+        description=(
+            'Number of new problems to add to your pool '
+            f'(max total pool size: {_POOL_MAX_SIZE}).'
+        ),
+        component=discord.ui.TextInput(
+            default=str(_POOL_DEFAULT_COUNT),
+            placeholder=str(_POOL_DEFAULT_COUNT),
+            required=False,
+            max_length=4,
+        ),
     )
-    upsolve_pct_input: discord.ui.TextInput['FillPoolModal'] = discord.ui.TextInput(
-        label='Upsolve percentage (0-100)',
-        default=str(_POOL_DEFAULT_UPSOLVE_PCT),
-        placeholder=str(_POOL_DEFAULT_UPSOLVE_PCT),
-        required=False,
-        max_length=4,
+    upsolve_pct_input: discord.ui.Label['FillPoolModal'] = discord.ui.Label(
+        text='Problems from available upsolving (%)',
+        description=(
+            'What percentage of the new problems should be taken from your '
+            'available upsolving (0-100)?'
+        ),
+        component=discord.ui.TextInput(
+            default=str(_POOL_DEFAULT_UPSOLVE_PCT),
+            placeholder=str(_POOL_DEFAULT_UPSOLVE_PCT),
+            required=False,
+            max_length=4,
+        ),
     )
-    replace_input: discord.ui.TextInput['FillPoolModal'] = discord.ui.TextInput(
-        label='Replace existing pool? (yes/no)',
-        default='no',
-        placeholder='no',
-        required=False,
-        max_length=10,
+    replace_input: discord.ui.Label['FillPoolModal'] = discord.ui.Label(
+        text='Replace existing pool?',
+        description='Choose whether to replace all problems currently in your pool.',
+        component=discord.ui.Select(
+            options=[
+                discord.SelectOption(
+                    label='No',
+                    value='no',
+                    description='Keep existing problems and add new ones',
+                    default=True,
+                ),
+                discord.SelectOption(
+                    label='Yes',
+                    value='yes',
+                    description='Replace all problems currently in your pool',
+                ),
+            ],
+            required=False,
+        ),
     )
-    min_limit_input: discord.ui.TextInput['FillPoolModal'] = discord.ui.TextInput(
-        label=f'Min delta ({_GITGUD_MIN_DELTA} to {_GITGUD_MAX_DELTA})',
-        default=_format_delta(_GITGUD_MIN_DELTA),
-        placeholder=_format_delta(_GITGUD_MIN_DELTA),
-        required=False,
-        max_length=6,
+    min_limit_input: discord.ui.Label['FillPoolModal'] = discord.ui.Label(
+        text=(
+            f'Minimum delta ({_format_delta(_GITGUD_MIN_DELTA)} '
+            f'to {_format_delta(_GITGUD_MAX_DELTA)})'
+        ),
+        description=(
+            'Lower rating offset relative to your rounded rating (multiple of 100).'
+        ),
+        component=discord.ui.TextInput(
+            default=_format_delta(_GITGUD_MIN_DELTA),
+            placeholder=_format_delta(_GITGUD_MIN_DELTA),
+            required=False,
+            max_length=6,
+        ),
     )
-    max_limit_input: discord.ui.TextInput['FillPoolModal'] = discord.ui.TextInput(
-        label=f'Max delta ({_GITGUD_MIN_DELTA} to {_GITGUD_MAX_DELTA})',
-        default=_format_delta(_GITGUD_MAX_DELTA),
-        placeholder=_format_delta(_GITGUD_MAX_DELTA),
-        required=False,
-        max_length=6,
+    max_limit_input: discord.ui.Label['FillPoolModal'] = discord.ui.Label(
+        text=(
+            f'Maximum delta ({_format_delta(_GITGUD_MIN_DELTA)} '
+            f'to {_format_delta(_GITGUD_MAX_DELTA)})'
+        ),
+        description=(
+            'Upper rating offset relative to your rounded rating (multiple of 100).'
+        ),
+        component=discord.ui.TextInput(
+            default=_format_delta(_GITGUD_MAX_DELTA),
+            placeholder=_format_delta(_GITGUD_MAX_DELTA),
+            required=False,
+            max_length=6,
+        ),
     )
 
     def __init__(self, cog: 'Codeforces') -> None:
@@ -127,11 +157,21 @@ class FillPoolModal(discord.ui.Modal, title='Fill Problem Pool'):
         try:
             await interaction.response.defer()
 
-            raw_count = self.count_input.value.strip()
-            raw_upsolve_pct = self.upsolve_pct_input.value.strip()
-            raw_replace = self.replace_input.value.strip()
-            raw_min = self.min_limit_input.value.strip()
-            raw_max = self.max_limit_input.value.strip()
+            count_field = self.count_input.component
+            upsolve_field = self.upsolve_pct_input.component
+            replace_field = self.replace_input.component
+            min_field = self.min_limit_input.component
+            max_field = self.max_limit_input.component
+            assert isinstance(count_field, discord.ui.TextInput)
+            assert isinstance(upsolve_field, discord.ui.TextInput)
+            assert isinstance(replace_field, discord.ui.Select)
+            assert isinstance(min_field, discord.ui.TextInput)
+            assert isinstance(max_field, discord.ui.TextInput)
+
+            raw_count = count_field.value.strip()
+            raw_upsolve_pct = upsolve_field.value.strip()
+            raw_min = min_field.value.strip()
+            raw_max = max_field.value.strip()
 
             try:
                 count = int(raw_count) if raw_count else _POOL_DEFAULT_COUNT
@@ -152,7 +192,8 @@ class FillPoolModal(discord.ui.Modal, title='Fill Problem Pool'):
                     'Upsolve percentage must be an integer between 0 and 100.'
                 ) from error
 
-            replace = _parse_bool_input(raw_replace) if raw_replace else False
+            selected_replace = replace_field.values[0] if replace_field.values else 'no'
+            replace = selected_replace == 'yes'
 
             try:
                 min_limit = int(raw_min) if raw_min else None

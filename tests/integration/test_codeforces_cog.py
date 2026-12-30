@@ -1315,11 +1315,24 @@ class TestPoolAndFillpool:
         modal = open_interaction.response.send_modal.call_args.args[0]
         assert isinstance(modal, FillPoolModal)
 
-        modal.count_input._value = '3'
-        modal.upsolve_pct_input._value = '0'
-        modal.replace_input._value = 'yes'
-        modal.min_limit_input._value = '-200'
-        modal.max_limit_input._value = '+200'
+        # Verify modal labels, descriptions, and Select Yes/No payload
+        payload = modal.to_dict()
+        assert len(payload['components']) == 5
+        assert (
+            payload['components'][1]['label'] == 'Problems from available upsolving (%)'
+        )
+        assert 'available upsolving' in payload['components'][1]['description'].lower()
+        assert payload['components'][2]['component']['type'] == 3
+        assert [
+            opt['value'] for opt in payload['components'][2]['component']['options']
+        ] == ['no', 'yes']
+        assert payload['components'][3]['label'].startswith('Minimum delta')
+        assert payload['components'][4]['label'].startswith('Maximum delta')
+
+        modal.count_input.component._value = '3'
+        modal.upsolve_pct_input.component._value = '0'
+        modal.min_limit_input.component._value = '-200'
+        modal.max_limit_input.component._value = '+200'
 
         submit_interaction = MagicMock(spec=discord.Interaction)
         submit_interaction.user = MagicMock(spec=discord.Member)
@@ -1329,6 +1342,10 @@ class TestPoolAndFillpool:
         submit_interaction.response.defer = AsyncMock()
         submit_interaction.followup = MagicMock()
         submit_interaction.followup.send = AsyncMock()
+
+        modal.replace_input.component._handle_submit(
+            submit_interaction, {'values': ['yes']}, {}
+        )
 
         with (
             patch('tle.util.codeforces_api.user.status', AsyncMock(return_value=[])),
@@ -1342,6 +1359,7 @@ class TestPoolAndFillpool:
         submit_interaction.response.defer.assert_awaited_once()
         submit_interaction.followup.send.assert_awaited_once()
         embed = submit_interaction.followup.send.await_args.kwargs['embed']
+        assert 'replaced' in embed.title.lower()
         fields = {f.name: f.value for f in embed.fields}
         assert fields['Problems added'] == '3'
         assert fields['Delta range'] == '-200 to +200'
