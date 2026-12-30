@@ -1,6 +1,7 @@
 import datetime
 import math
 import random
+import re
 from collections import defaultdict
 from collections.abc import Sequence
 
@@ -53,6 +54,8 @@ _POOL_MIN_COUNT = 1
 _POOL_MAX_SIZE = 100
 _POOL_DEFAULT_COUNT = 10
 _POOL_DEFAULT_UPSOLVE_PCT = 0
+_ADDPOOL_MAX_PROBLEMS = 10
+_PROBLEM_ID_RE = re.compile(r'^(\d+)([A-Za-z][A-Za-z0-9]*)$')
 
 
 class CodeforcesCogError(commands.CommandError):
@@ -473,7 +476,7 @@ class Codeforces(commands.Cog):
                 prob.name not in solved_ok
                 and prob.name not in excluded_names
                 and prob.name not in seen_upsolve
-                and not prob.is_special()
+                and not cf_common.is_nonstandard_problem(prob)
                 and prob.contestId in contests
                 and prob.rating is not None
                 and lower <= prob.rating - rating <= upper
@@ -718,6 +721,256 @@ class Codeforces(commands.Cog):
     async def fillpool_slash(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(FillPoolModal(self))
 
+    async def _resolve_problem_by_id(
+        self,
+        contest_id: int,
+        index: str,
+        problem_by_key: dict[tuple[int, str], cf.Problem],
+        fetched_contests: dict[int, tuple[cf.Contest | None, list[cf.Problem]]],
+    ) -> tuple[cf.Problem | None, str | None]:
+        direct = problem_by_key.get((contest_id, index))
+        if direct is not None:
+            return direct, None
+
+        if contest_id not in fetched_contests:
+            target_contest: cf.Contest | None = None
+            problemset: list[cf.Problem] = []
+            try:
+                problemset = await self.bot.cf_cache.problemset_cache.get_problemset(
+                    contest_id
+                )
+                try:
+                    target_contest = self.bot.cf_cache.contest_cache.get_contest(
+                        contest_id
+                    )
+                except ContestNotFound:
+                    target_contest = None
+            except ProblemsetNotCached:
+                if contest_id < cf.GYM_ID_THRESHOLD:
+                    try:
+                        (
+                            target_contest,
+                            problemset,
+                            _,
+                        ) = await cf.contest.public_standings(
+                            contest_id=contest_id, include_rows=False
+                        )
+                    except cf.CodeforcesApiError:
+                        target_contest, problemset = None, []
+            fetched_contests[contest_id] = (target_contest, problemset)
+        else:
+            target_contest, problemset = fetched_contests[contest_id]
+
+        matched = next((p for p in problemset if p.index.upper() == index), None)
+        if matched is None:
+            return None, 'problem not found.'
+
+        canonical = self.bot.cf_cache.problem_cache.problem_by_name.get(matched.name)
+        if canonical is None:
+            return None, 'problem has no rating or is not in the rated problemset.'
+
+        if (
+            target_contest is not None
+            and target_contest.startTimeSeconds is not None
+            and canonical.contestId is not None
+        ):
+            try:
+                canonical_contest = self.bot.cf_cache.contest_cache.get_contest(
+                    canonical.contestId
+                )
+            except ContestNotFound:
+                canonical_contest = None
+            if (
+                canonical_contest is not None
+                and canonical_contest.startTimeSeconds is not None
+                and abs(
+                    canonical_contest.startTimeSeconds - target_contest.startTimeSeconds
+                )
+                > 24 * 60 * 60
+            ):
+                return None, 'problem is not available in the rated problem cache.'
+
+        return canonical, None
+
+    @commands.hybrid_command(
+        brief='Add specific problems to your pool',
+        usage='<problem_id...>',
+        help=(
+            f'Add up to {_ADDPOOL_MAX_PROBLEMS} specific Codeforces problems '
+            'to your personal pool.\n'
+            'Pass space-separated problem IDs strictly in the format 1900C or '
+            '1900C1.\n'
+            'Shared problems across multiple divisions are automatically '
+            'resolved to the canonical cached problem.\n'
+            'Returns a summary of added and skipped problems; if any problem '
+            'fails, a second alert message explains the reason for the first '
+            'failure.\n' + _GITGUD_SCORING_HELP
+        ),
+    )
+    @cf_common.user_guard(group='gitgud')
+    async def addpool(
+        self,
+        ctx: commands.Context,
+        *,
+        problems: str | None = commands.parameter(
+            default=None,
+            description=(
+                f'Space-separated problem IDs, up to {_ADDPOOL_MAX_PROBLEMS}, '
+                'e.g. 1900C 1901C1.'
+            ),
+        ),
+    ) -> None:
+        tokens = problems.split() if problems else []
+        if not tokens:
+            raise CodeforcesCogError(
+                f'Provide at least one problem ID (up to {_ADDPOOL_MAX_PROBLEMS}, '
+                'e.g. ;addpool 1900C 1901C1).'
+            )
+        if len(tokens) > _ADDPOOL_MAX_PROBLEMS:
+            raise CodeforcesCogError(
+                f'You can add at most {_ADDPOOL_MAX_PROBLEMS} problems at a time.'
+            )
+
+        if ctx.interaction is not None:
+            await ctx.defer()
+
+        (handle,) = await cf_common.resolve_handles(
+            ctx, self.converter, ('!' + str(ctx.author),)
+        )
+        user_id = ctx.message.author.id
+        user = await self.bot.user_db.fetch_cf_user(handle)
+        rating = round(user.effective_rating, -2)
+        submissions = await cf.user.status(handle=handle)
+        solved_ok = {sub.problem.name for sub in submissions if sub.verdict == 'OK'}
+
+        existing_rows = await self.bot.user_db.get_pool(user_id)
+        solved_in_pool = [
+            row.problem_name for row in existing_rows if row.problem_name in solved_ok
+        ]
+        unsolved_rows = [
+            row for row in existing_rows if row.problem_name not in solved_ok
+        ]
+        existing_names = {row.problem_name for row in unsolved_rows}
+
+        problem_by_key: dict[tuple[int, str], cf.Problem] = {
+            (prob.contestId, prob.index.upper()): prob
+            for prob in self.bot.cf_cache.problem_cache.problems
+            if prob.contestId is not None
+        }
+        fetched_contests: dict[int, tuple[cf.Contest | None, list[cf.Problem]]] = {}
+
+        added_problems: list[cf.Problem] = []
+        added_names: set[str] = set()
+        failed_entries: list[tuple[str, str]] = []
+
+        for token in tokens:
+            match = _PROBLEM_ID_RE.match(token)
+            if not match:
+                failed_entries.append(
+                    (
+                        token,
+                        'invalid problem ID format (expected e.g. 1900C or 1900C1).',
+                    )
+                )
+                continue
+
+            contest_id = int(match.group(1))
+            index = match.group(2).upper()
+            problem, error_reason = await self._resolve_problem_by_id(
+                contest_id, index, problem_by_key, fetched_contests
+            )
+            if problem is None:
+                failed_entries.append((token, error_reason or 'problem not found.'))
+                continue
+
+            if problem.rating is None:
+                failed_entries.append((token, 'problem has no rating.'))
+                continue
+
+            if cf_common.is_nonstandard_problem(problem):
+                failed_entries.append(
+                    (token, 'problem is special or from a non-standard contest.')
+                )
+                continue
+
+            if problem.contestId is not None and cf_common.is_contest_writer(
+                problem.contestId, handle
+            ):
+                failed_entries.append((token, 'you are a writer for this contest.'))
+                continue
+
+            if problem.name in solved_ok:
+                failed_entries.append((token, 'you have already solved this problem.'))
+                continue
+
+            delta = problem.rating - rating
+            if delta not in constants.GITGUD_POINTS_BY_DELTA:
+                failed_entries.append(
+                    (
+                        token,
+                        f'problem rating ({problem.rating}) is outside your '
+                        f'allowed delta range ({_format_delta(_GITGUD_MIN_DELTA)} '
+                        f'to {_format_delta(_GITGUD_MAX_DELTA)}).',
+                    )
+                )
+                continue
+
+            if problem.name in existing_names:
+                failed_entries.append((token, 'problem is already in your pool.'))
+                continue
+
+            if problem.name in added_names:
+                failed_entries.append((token, 'duplicate problem in request.'))
+                continue
+
+            if len(unsolved_rows) + len(added_problems) >= _POOL_MAX_SIZE:
+                failed_entries.append(
+                    (token, f'your pool is full ({_POOL_MAX_SIZE}/{_POOL_MAX_SIZE}).')
+                )
+                continue
+
+            added_names.add(problem.name)
+            added_problems.append(problem)
+
+        if added_problems:
+            await self.bot.user_db.update_pool(user_id, solved_in_pool, added_problems)
+            final_pool_size = len(unsolved_rows) + len(added_problems)
+        else:
+            final_pool_size = len(existing_rows)
+
+        title = (
+            f'Problem pool updated for `{handle}`'
+            if added_problems
+            else f'Problem pool unchanged for `{handle}`'
+        )
+        embed = discord_common.cf_color_embed(title=title)
+        embed.add_field(name='Added', value=str(len(added_problems)), inline=True)
+        embed.add_field(name='Not added', value=str(len(failed_entries)), inline=True)
+        embed.add_field(
+            name='Current pool size',
+            value=f'{final_pool_size} / {_POOL_MAX_SIZE}',
+            inline=True,
+        )
+        if added_problems:
+            added_lines = '\n'.join(
+                f'{prob.contest_identifier}: [{prob.name}]({prob.url}) [{prob.rating}]'
+                for prob in added_problems
+            )
+            embed.add_field(name='Added problems', value=added_lines, inline=False)
+        if failed_entries:
+            failed_list = ', '.join(f'`{tok}`' for tok, _ in failed_entries)
+            embed.add_field(name='Not added problems', value=failed_list, inline=False)
+
+        await ctx.send(embed=embed)
+
+        if failed_entries:
+            first_token, first_reason = failed_entries[0]
+            await ctx.send(
+                embed=discord_common.embed_alert(
+                    f'Could not add `{first_token}`: {first_reason}'
+                )
+            )
+
     @commands.hybrid_command(
         brief='Upsolve a problem',
         usage='[number|random|lowest|highest] [min_limit [max_limit]]',
@@ -788,7 +1041,7 @@ class Codeforces(commands.Cog):
             prob
             for prob in self.bot.cf_cache.problem_cache.problems
             if prob.name not in solved
-            and not prob.is_special()
+            and not cf_common.is_nonstandard_problem(prob)
             and prob.contestId in contests
             and prob.rating is not None
             and prob.rating - rating in constants.GITGUD_POINTS_BY_DELTA
