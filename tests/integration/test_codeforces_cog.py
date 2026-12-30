@@ -13,7 +13,8 @@ from tle.cogs.codeforces import (
     CodeforcesCogError,
     FillPoolModal,
 )
-from tle.util.cache import ContestNotFound
+from tle.util import codeforces_common as cf_common
+from tle.util.cache import ContestNotFound, ProblemsetNotCached
 from tle.util.codeforces_api import Contest, Member, Party, Problem, Submission, User
 from tle.util.db.user_db_conn import Gitgud
 
@@ -87,7 +88,7 @@ def _make_submission(problem, verdict='OK'):
 
 
 @pytest.fixture
-async def cog_env(user_db):
+async def cog_env(user_db, monkeypatch):
     """Set up a Codeforces cog with mocked bot and services."""
     bot = MagicMock()
     bot.user_db = user_db
@@ -110,13 +111,18 @@ async def cog_env(user_db):
     cf_cache.problem_cache.problem_by_name = {p.name: p for p in problems}
     cf_cache.contest_cache.get_contest.return_value = contest
     cf_cache.contest_cache.contest_by_id = {1: contest}
+    cf_cache.problemset_cache.get_problemset = AsyncMock(
+        side_effect=ProblemsetNotCached
+    )
     bot.cf_cache = cf_cache
+    monkeypatch.setattr(cf_common, 'cf_cache', cf_cache)
 
     cog = Codeforces(bot)
 
     # Mock context
     ctx = MagicMock()
     ctx.send = AsyncMock()
+    ctx.defer = AsyncMock()
     ctx.author = MagicMock()
     ctx.author.id = 12345
     ctx.author.__str__ = MagicMock(return_value='TestUser#1234')
@@ -1064,8 +1070,23 @@ def test_help_texts_reflect_delta_range_and_options():
         or 'no longer' in Codeforces.nogud.help.lower()
     )
 
+    assert Codeforces.addpool.app_command is not None
+    assert Codeforces.addpool.brief == 'Add specific problems to your pool'
+    assert Codeforces.addpool.usage == '<problem_id...>'
+    assert '(' not in Codeforces.addpool.help
+    assert ')' not in Codeforces.addpool.help
+    assert 'Problems must be' not in Codeforces.addpool.help
+    assert '1900C' in Codeforces.addpool.help
+    assert '1900C1' in Codeforces.addpool.help
+    assert '89' in Codeforces.addpool.help
+    problems_param = Codeforces.addpool.clean_params['problems']
+    assert problems_param.description is not None
+    assert '(' not in problems_param.description
+    assert ')' not in problems_param.description
+    assert '10' in problems_param.description
 
-# --- pool & fillpool ---
+
+# --- pool, fillpool & addpool ---
 
 
 class TestPoolAndFillpool:
@@ -1077,9 +1098,11 @@ class TestPoolAndFillpool:
 
         assert bot.get_command('pool') is not None
         assert bot.get_command('fillpool') is not None
+        assert bot.get_command('addpool') is not None
         tree_names = {cmd.name for cmd in bot.tree.get_commands()}
         assert 'pool' in tree_names
         assert 'fillpool' in tree_names
+        assert 'addpool' in tree_names
 
     def test_clamp_delta_uses_scoring_bounds(self):
         assert Codeforces._clamp_delta(600) == 500
@@ -1580,6 +1603,302 @@ class TestPoolAndFillpool:
             pytest.raises(CodeforcesCogError, match='Your problem pool is empty'),
         ):
             await Codeforces.pool.callback(cog, ctx)
+
+
+class TestAddPoolAndNonstandardFilter:
+    async def test_upsolve_and_fillpool_exclude_nonstandard_contests(self, cog_env):
+        cog, ctx, bot, _ = cog_env
+        contests = {
+            1: _make_contest(id=1, name='Codeforces Round #900', start=2_000_000),
+            2: _make_contest(
+                id=2, name='April Fools Day Contest 2024', start=2_100_000
+            ),
+        }
+        bot.cf_cache.contest_cache.get_contest.side_effect = lambda cid: contests[cid]
+        std_prob = _make_problem(contestId=1, index='A', name='Standard P', rating=3000)
+        fools_prob = _make_problem(contestId=2, index='A', name='Fools P', rating=3000)
+        bot.cf_cache.problem_cache.problems = [std_prob, fools_prob]
+        bot.cf_cache.problem_cache.problem_by_name = {
+            std_prob.name: std_prob,
+            fools_prob.name: fools_prob,
+        }
+        subs = [
+            _make_submission(_make_problem(contestId=1, index='Z', name='Solved 1')),
+            _make_submission(_make_problem(contestId=2, index='Z', name='Solved 2')),
+        ]
+
+        with (
+            patch(
+                'tle.util.codeforces_common.resolve_handles',
+                AsyncMock(return_value=('tourist',)),
+            ),
+            patch('tle.util.codeforces_api.user.status', AsyncMock(return_value=subs)),
+            patch('tle.util.codeforces_common.is_contest_writer', return_value=False),
+        ):
+            await Codeforces.upsolve.callback(cog, ctx)
+            desc = ctx.send.await_args.kwargs['embed'].description
+            assert 'Standard P' in desc
+            assert 'Fools P' not in desc
+
+            await Codeforces.fillpool.callback(cog, ctx, 5, 100, True)
+            rows = await bot.user_db.get_pool(ctx.author.id)
+            assert [r.problem_name for r in rows] == ['Standard P']
+
+    async def test_addpool_empty_and_too_many_problems_raise(self, cog_env):
+        cog, ctx, _, _ = cog_env
+        with pytest.raises(CodeforcesCogError, match='Provide at least one problem ID'):
+            await Codeforces.addpool.callback(cog, ctx, problems=None)
+        with pytest.raises(CodeforcesCogError, match='Provide at least one problem ID'):
+            await Codeforces.addpool.callback(cog, ctx, problems='   ')
+        eleven = ' '.join(f'1900{chr(65 + i)}' for i in range(11))
+        with pytest.raises(CodeforcesCogError, match='at most 10 problems'):
+            await Codeforces.addpool.callback(cog, ctx, problems=eleven)
+
+    async def test_addpool_case1_all_added_including_attempted_non_ok(self, cog_env):
+        cog, ctx, bot, _ = cog_env
+        p1 = _make_problem(contestId=1900, index='C', name='Tree Compass', rating=3000)
+        p2 = _make_problem(contestId=1900, index='C1', name='Easy Version', rating=3200)
+        bot.cf_cache.problem_cache.problems = [p1, p2]
+        bot.cf_cache.problem_cache.problem_by_name = {p1.name: p1, p2.name: p2}
+        attempted_wa = _make_submission(p1, verdict='WRONG_ANSWER')
+
+        with (
+            patch(
+                'tle.util.codeforces_common.resolve_handles',
+                AsyncMock(return_value=('tourist',)),
+            ),
+            patch(
+                'tle.util.codeforces_api.user.status',
+                AsyncMock(return_value=[attempted_wa]),
+            ),
+            patch('tle.util.codeforces_common.is_contest_writer', return_value=False),
+        ):
+            await Codeforces.addpool.callback(cog, ctx, problems='1900C 1900c1')
+
+        # Only 1 message sent (no alert message)
+        ctx.send.assert_awaited_once()
+        embed = ctx.send.await_args.kwargs['embed']
+        assert 'updated' in embed.title.lower()
+        fields = {f.name: f.value for f in embed.fields}
+        assert fields['Added'] == '2'
+        assert fields['Not added'] == '0'
+        assert fields['Current pool size'] == '2 / 100'
+        assert '1900C: [Tree Compass]' in fields['Added problems']
+        assert '[3000]' in fields['Added problems']
+        assert '1900C1: [Easy Version]' in fields['Added problems']
+        assert 'Not added problems' not in fields
+        assert {r.problem_name for r in await bot.user_db.get_pool(ctx.author.id)} == {
+            'Tree Compass',
+            'Easy Version',
+        }
+
+    async def test_addpool_case2_mixed_success_and_first_failure_alert(self, cog_env):
+        cog, ctx, bot, _ = cog_env
+        contests = {
+            1900: _make_contest(id=1900, name='Round #900', start=2_000_000),
+            1905: _make_contest(id=1905, name='Kotlin Heroes 10', start=2_100_000),
+        }
+        bot.cf_cache.contest_cache.get_contest.side_effect = lambda cid: contests[cid]
+        valid = _make_problem(contestId=1900, index='C', name='Valid P', rating=3000)
+        too_hard = _make_problem(
+            contestId=1900, index='F', name='Too Hard', rating=3600
+        )
+        nonstd = _make_problem(contestId=1905, index='A', name='Kotlin P', rating=3000)
+        solved = _make_problem(
+            contestId=1900, index='A', name='Already OK', rating=3000
+        )
+        all_probs = [valid, too_hard, nonstd, solved]
+        bot.cf_cache.problem_cache.problems = all_probs
+        bot.cf_cache.problem_cache.problem_by_name = {p.name: p for p in all_probs}
+
+        with (
+            patch(
+                'tle.util.codeforces_common.resolve_handles',
+                AsyncMock(return_value=('tourist',)),
+            ),
+            patch(
+                'tle.util.codeforces_api.user.status',
+                AsyncMock(return_value=[_make_submission(solved, 'OK')]),
+            ),
+            patch('tle.util.codeforces_common.is_contest_writer', return_value=False),
+        ):
+            await Codeforces.addpool.callback(
+                cog,
+                ctx,
+                problems='1900C 1900F 1905A 1900A 1900-C https://codeforces.com/contest/1900/problem/C',
+            )
+
+        assert ctx.send.await_count == 2
+        summary_embed = ctx.send.await_args_list[0].kwargs['embed']
+        alert_embed = ctx.send.await_args_list[1].kwargs['embed']
+        fields = {f.name: f.value for f in summary_embed.fields}
+        assert fields['Added'] == '1'
+        assert fields['Not added'] == '5'
+        assert fields['Current pool size'] == '1 / 100'
+        assert '1900C: [Valid P]' in fields['Added problems']
+        assert '`1900F`' in fields['Not added problems']
+        assert '`1905A`' in fields['Not added problems']
+        assert '`1900A`' in fields['Not added problems']
+        assert '`1900-C`' in fields['Not added problems']
+        # Second message explains only the first failure (1900F)
+        assert '1900F' in alert_embed.description
+        assert 'outside your allowed delta range' in alert_embed.description
+
+    async def test_addpool_case3_zero_added_preserves_db_and_sends_two_messages(
+        self, cog_env
+    ):
+        cog, ctx, bot, _ = cog_env
+        solved_in_pool = _make_problem(
+            contestId=1900, index='A', name='Solved In Pool', rating=3000
+        )
+        bot.cf_cache.problem_cache.problems = [solved_in_pool]
+        bot.cf_cache.problem_cache.problem_by_name = {
+            solved_in_pool.name: solved_in_pool
+        }
+        await bot.user_db.add_to_pool(ctx.author.id, [solved_in_pool])
+
+        with (
+            patch(
+                'tle.util.codeforces_common.resolve_handles',
+                AsyncMock(return_value=('tourist',)),
+            ),
+            patch(
+                'tle.util.codeforces_api.user.status',
+                AsyncMock(return_value=[_make_submission(solved_in_pool, 'OK')]),
+            ),
+            patch('tle.util.codeforces_common.is_contest_writer', return_value=False),
+        ):
+            await Codeforces.addpool.callback(cog, ctx, problems='1900A 1900-BAD')
+
+        assert ctx.send.await_count == 2
+        summary_embed = ctx.send.await_args_list[0].kwargs['embed']
+        alert_embed = ctx.send.await_args_list[1].kwargs['embed']
+        assert 'unchanged' in summary_embed.title.lower()
+        fields = {f.name: f.value for f in summary_embed.fields}
+        assert fields['Added'] == '0'
+        assert fields['Not added'] == '2'
+        assert fields['Current pool size'] == '1 / 100'
+        assert 'Added problems' not in fields
+        assert '`1900A`' in fields['Not added problems']
+        assert '`1900-BAD`' in fields['Not added problems']
+        assert '1900A' in alert_embed.description
+        assert 'already solved' in alert_embed.description
+        # DB was untouched because 0 problems were added
+        assert [r.problem_name for r in await bot.user_db.get_pool(ctx.author.id)] == [
+            'Solved In Pool'
+        ]
+
+    async def test_addpool_resolves_multidivision_via_cache_and_api_and_deduplicates(
+        self, cog_env
+    ):
+        cog, ctx, bot, _ = cog_env
+        contests = {
+            1900: _make_contest(id=1900, name='Round #900 (Div. 1)', start=2_000_000),
+            1901: _make_contest(id=1901, name='Round #900 (Div. 2)', start=2_000_000),
+            1902: _make_contest(id=1902, name='Round #900 (Div. 3)', start=2_000_000),
+            1500: _make_contest(id=1500, name='Old Round', start=1_000_000),
+        }
+        bot.cf_cache.contest_cache.get_contest.side_effect = lambda cid: contests[cid]
+        # ProblemCache only stores canonical Div. 1 (1900A) and Old Round (1500A)
+        canonical_div1 = _make_problem(
+            contestId=1900, index='A', name='Shared Div Problem', rating=3000
+        )
+        old_same_name = _make_problem(
+            contestId=1500, index='A', name='Reused Title', rating=3000
+        )
+        bot.cf_cache.problem_cache.problems = [canonical_div1, old_same_name]
+        bot.cf_cache.problem_cache.problem_by_name = {
+            canonical_div1.name: canonical_div1,
+            old_same_name.name: old_same_name,
+        }
+
+        # Div. 2 (1901) is in problemset_cache; Div. 3 (1902) uses public_standings
+        div2_copy = _make_problem(
+            contestId=1901, index='C', name='Shared Div Problem', rating=3000
+        )
+        div3_unrelated_title = _make_problem(
+            contestId=1902, index='E', name='Reused Title', rating=3000
+        )
+
+        async def fake_get_problemset(cid):
+            if cid == 1901:
+                return [div2_copy]
+            raise ProblemsetNotCached(cid)
+
+        bot.cf_cache.problemset_cache.get_problemset = AsyncMock(
+            side_effect=fake_get_problemset
+        )
+
+        with (
+            patch(
+                'tle.util.codeforces_common.resolve_handles',
+                AsyncMock(return_value=('tourist',)),
+            ),
+            patch('tle.util.codeforces_api.user.status', AsyncMock(return_value=[])),
+            patch('tle.util.codeforces_common.is_contest_writer', return_value=False),
+            patch(
+                'tle.util.codeforces_api.contest.public_standings',
+                AsyncMock(return_value=(contests[1902], [div3_unrelated_title], [])),
+            ) as mock_standings,
+        ):
+            # Pass Div. 2 ID first (resolves to canonical 1900A), then Div. 1 ID
+            # (duplicate!), then 1902E (reused title from another year -> rejected!)
+            await Codeforces.addpool.callback(cog, ctx, problems='1901C 1900A 1902E')
+
+        mock_standings.assert_awaited_once_with(contest_id=1902, include_rows=False)
+        rows = await bot.user_db.get_pool(ctx.author.id)
+        assert [(r.problem_name, r.contest_id, r.p_index) for r in rows] == [
+            ('Shared Div Problem', 1900, 'A')
+        ]
+        summary_embed = ctx.send.await_args_list[0].kwargs['embed']
+        alert_embed = ctx.send.await_args_list[1].kwargs['embed']
+        fields = {f.name: f.value for f in summary_embed.fields}
+        assert fields['Added'] == '1'
+        assert fields['Not added'] == '2'
+        assert '1900A: [Shared Div Problem]' in fields['Added problems']
+        assert '`1900A`' in fields['Not added problems']
+        assert '`1902E`' in fields['Not added problems']
+        assert '1900A' in alert_embed.description
+        assert 'duplicate' in alert_embed.description
+
+    async def test_addpool_adds_up_to_100_cap_and_rejects_overflow(self, cog_env):
+        cog, ctx, bot, _ = cog_env
+        existing = [
+            _make_problem(contestId=1, index=str(i), name=f'Existing {i}', rating=3000)
+            for i in range(1, 99)
+        ]
+        await bot.user_db.add_to_pool(ctx.author.id, existing)
+
+        new_probs = [
+            _make_problem(contestId=1900, index='A', name='New A', rating=3000),
+            _make_problem(contestId=1900, index='B', name='New B', rating=3000),
+            _make_problem(contestId=1900, index='C', name='New C', rating=3000),
+        ]
+        bot.cf_cache.problem_cache.problems = new_probs
+        bot.cf_cache.problem_cache.problem_by_name = {p.name: p for p in new_probs}
+
+        ctx.interaction = MagicMock()
+        with (
+            patch(
+                'tle.util.codeforces_common.resolve_handles',
+                AsyncMock(return_value=('tourist',)),
+            ),
+            patch('tle.util.codeforces_api.user.status', AsyncMock(return_value=[])),
+            patch('tle.util.codeforces_common.is_contest_writer', return_value=False),
+        ):
+            await Codeforces.addpool.callback(cog, ctx, problems='1900A 1900B 1900C')
+
+        ctx.defer.assert_awaited_once()
+        assert len(await bot.user_db.get_pool(ctx.author.id)) == 100
+        summary_embed = ctx.send.await_args_list[0].kwargs['embed']
+        alert_embed = ctx.send.await_args_list[1].kwargs['embed']
+        fields = {f.name: f.value for f in summary_embed.fields}
+        assert fields['Added'] == '2'
+        assert fields['Not added'] == '1'
+        assert fields['Current pool size'] == '100 / 100'
+        assert '`1900C`' in fields['Not added problems']
+        assert '1900C' in alert_embed.description
+        assert 'pool is full' in alert_embed.description
 
 
 # --- active_challenge ---
