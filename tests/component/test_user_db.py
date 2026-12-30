@@ -311,6 +311,52 @@ class TestUserPool:
                 p.name for p in per_user_problems[u]
             }
 
+    async def test_replace_pool_rollback_preserved_during_concurrent_unrelated_write(
+        self, user_db, make_problem
+    ):
+        original = [
+            make_problem(name='Original 1', contestId=1, index='A'),
+            make_problem(name='Original 2', contestId=1, index='B'),
+        ]
+        replacement = [make_problem(name='Replacement 1', contestId=2, index='A')]
+        await user_db.add_to_pool('user1', original)
+
+        entered_insert = asyncio.Event()
+        handle_started = asyncio.Event()
+        original_executemany = user_db.conn.executemany
+
+        async def failing_executemany(sql, parameters):
+            entered_insert.set()
+            await handle_started.wait()
+            # Give the concurrent set_handle task a chance to attempt its commit
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            raise RuntimeError('simulated insert failure')
+
+        user_db.conn.executemany = failing_executemany
+        try:
+
+            async def run_set_handle():
+                await entered_insert.wait()
+                handle_started.set()
+                return await user_db.set_handle(222, 1, 'benq')
+
+            replace_task = asyncio.create_task(
+                user_db.replace_pool('user1', replacement)
+            )
+            handle_task = asyncio.create_task(run_set_handle())
+
+            with pytest.raises(RuntimeError, match='simulated insert failure'):
+                await replace_task
+            assert await handle_task == 1
+        finally:
+            user_db.conn.executemany = original_executemany
+
+        # Rollback must have restored the original pool despite concurrent set_handle
+        rows = await user_db.get_pool('user1')
+        assert {r.problem_name for r in rows} == {'Original 1', 'Original 2'}
+        assert await user_db.get_handle(222, 1) == 'benq'
+
 
 class TestDuel:
     async def test_register_and_is_duelist(self, user_db):

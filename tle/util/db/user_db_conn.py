@@ -1,9 +1,11 @@
 # mypy: disable-error-code="no-any-return"
 import asyncio
+import functools
 from collections import namedtuple
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import asynccontextmanager
 from enum import IntEnum
-from typing import Any
+from typing import Any, ParamSpec
 
 import aiosqlite
 from discord.ext import commands
@@ -95,11 +97,43 @@ _VALID_COLUMNS = frozenset(
 )
 
 
+_P = ParamSpec('_P')
+
+
+def _serialized_write(
+    func: Callable[_P, Any],
+) -> Callable[_P, Any]:
+    @functools.wraps(func)
+    async def wrapper(self: 'UserDbConn', *args: Any, **kwargs: Any) -> Any:
+        async with self._write_lock():
+            return await func(self, *args, **kwargs)
+
+    return wrapper
+
+
 class UserDbConn:
     def __init__(self, dbfile: str) -> None:
         self.db_file = dbfile
         self._conn: aiosqlite.Connection | None = None
         self._tx_lock = asyncio.Lock()
+        self._tx_owner: asyncio.Task[Any] | None = None
+
+    @asynccontextmanager
+    async def _write_lock(self) -> AsyncIterator[None]:
+        current = asyncio.current_task()
+        if self._tx_owner is current:
+            yield
+            return
+        async with self._tx_lock:
+            self._tx_owner = current
+            try:
+                yield
+            except BaseException:
+                if self._conn is not None and self._conn.in_transaction:
+                    await self._conn.rollback()
+                raise
+            finally:
+                self._tx_owner = None
 
     @property
     def conn(self) -> aiosqlite.Connection:
@@ -113,6 +147,7 @@ class UserDbConn:
         self._conn.row_factory = namedtuple_factory
         await self.create_tables()
 
+    @_serialized_write
     async def create_tables(self) -> None:
         await self.conn.execute("""
             CREATE TABLE IF NOT EXISTS user_handle (
@@ -360,6 +395,7 @@ class UserDbConn:
 
     # Helper functions.
 
+    @_serialized_write
     async def _insert_one(
         self, table: str, columns: Sequence[str], values: tuple[Any, ...]
     ) -> int:
@@ -377,6 +413,7 @@ class UserDbConn:
         await self.conn.commit()
         return rc
 
+    @_serialized_write
     async def _insert_many(
         self, table: str, columns: Sequence[str], values: list[tuple[Any, ...]]
     ) -> int:
@@ -416,6 +453,7 @@ class UserDbConn:
             cursor.row_factory = row_factory
         return await cursor.fetchall()
 
+    @_serialized_write
     async def new_challenge(
         self, user_id: int, issue_time: float, prob: Any, delta: int
     ) -> int:
@@ -525,6 +563,7 @@ class UserDbConn:
         cursor = await self.conn.execute(query, (user_id, Gitgud.FORCED_NOGUD))
         return await cursor.fetchall()
 
+    @_serialized_write
     async def complete_challenge(
         self, user_id: int, challenge_id: int, finish_time: float, points: int
     ) -> int:
@@ -551,6 +590,7 @@ class UserDbConn:
         await self.conn.commit()
         return 1
 
+    @_serialized_write
     async def skip_challenge(self, user_id: int, challenge_id: int, status: int) -> int:
         query1 = """
             UPDATE user_challenge SET active_challenge_id = NULL, issue_time = NULL
@@ -581,6 +621,7 @@ class UserDbConn:
         cursor = await self.conn.execute(query, (user_id,))
         return await cursor.fetchall()
 
+    @_serialized_write
     async def add_to_pool(self, user_id: int | str, problems: Sequence[Any]) -> int:
         if not problems:
             return 0
@@ -590,11 +631,11 @@ class UserDbConn:
             VALUES (?, ?, ?, ?)
         """
         rows = [(user_id, prob.name, prob.contestId, prob.index) for prob in problems]
-        async with self._tx_lock:
-            cursor = await self.conn.executemany(query, rows)
-            await self.conn.commit()
-            return cursor.rowcount
+        cursor = await self.conn.executemany(query, rows)
+        await self.conn.commit()
+        return cursor.rowcount
 
+    @_serialized_write
     async def replace_pool(self, user_id: int | str, problems: Sequence[Any]) -> int:
         delete_query = 'DELETE FROM user_pool WHERE user_id = ?'
         insert_query = """
@@ -603,20 +644,20 @@ class UserDbConn:
             VALUES (?, ?, ?, ?)
         """
         rows = [(user_id, prob.name, prob.contestId, prob.index) for prob in problems]
-        async with self._tx_lock:
-            await self.conn.execute('BEGIN IMMEDIATE')
-            try:
-                await self.conn.execute(delete_query, (user_id,))
-                rc = 0
-                if rows:
-                    cursor = await self.conn.executemany(insert_query, rows)
-                    rc = cursor.rowcount
-                await self.conn.commit()
-                return rc
-            except BaseException:
-                await self.conn.rollback()
-                raise
+        await self.conn.execute('BEGIN IMMEDIATE')
+        try:
+            await self.conn.execute(delete_query, (user_id,))
+            rc = 0
+            if rows:
+                cursor = await self.conn.executemany(insert_query, rows)
+                rc = cursor.rowcount
+            await self.conn.commit()
+            return rc
+        except BaseException:
+            await self.conn.rollback()
+            raise
 
+    @_serialized_write
     async def update_pool(
         self,
         user_id: int | str,
@@ -633,26 +674,26 @@ class UserDbConn:
         rows = [
             (user_id, prob.name, prob.contestId, prob.index) for prob in add_problems
         ]
-        async with self._tx_lock:
-            await self.conn.execute('BEGIN IMMEDIATE')
-            try:
-                if remove_names:
-                    placeholders = ', '.join(['?'] * len(remove_names))
-                    await self.conn.execute(
-                        f'DELETE FROM user_pool WHERE user_id = ? '
-                        f'AND problem_name IN ({placeholders})',
-                        (user_id, *remove_names),
-                    )
-                rc = 0
-                if rows:
-                    cursor = await self.conn.executemany(insert_query, rows)
-                    rc = cursor.rowcount
-                await self.conn.commit()
-                return rc
-            except BaseException:
-                await self.conn.rollback()
-                raise
+        await self.conn.execute('BEGIN IMMEDIATE')
+        try:
+            if remove_names:
+                placeholders = ', '.join(['?'] * len(remove_names))
+                await self.conn.execute(
+                    f'DELETE FROM user_pool WHERE user_id = ? '
+                    f'AND problem_name IN ({placeholders})',
+                    (user_id, *remove_names),
+                )
+            rc = 0
+            if rows:
+                cursor = await self.conn.executemany(insert_query, rows)
+                rc = cursor.rowcount
+            await self.conn.commit()
+            return rc
+        except BaseException:
+            await self.conn.rollback()
+            raise
 
+    @_serialized_write
     async def remove_from_pool(
         self, user_id: int | str, problem_names: Sequence[str]
     ) -> int:
@@ -663,11 +704,11 @@ class UserDbConn:
             DELETE FROM user_pool
             WHERE user_id = ? AND problem_name IN ({placeholders})
         """
-        async with self._tx_lock:
-            cursor = await self.conn.execute(query, (user_id, *problem_names))
-            await self.conn.commit()
-            return cursor.rowcount
+        cursor = await self.conn.execute(query, (user_id, *problem_names))
+        await self.conn.commit()
+        return cursor.rowcount
 
+    @_serialized_write
     async def cache_cf_user(self, user: Any) -> int:
         query = """
             INSERT OR REPLACE INTO cf_user_cache
@@ -694,6 +735,7 @@ class UserDbConn:
         user = await cursor.fetchone()
         return cf.fix_urls(cf.User._make(user)) if user else None
 
+    @_serialized_write
     async def set_handle(self, user_id: int, guild_id: int, handle: str) -> int:
         query = """
             SELECT user_id FROM user_handle
@@ -712,6 +754,7 @@ class UserDbConn:
         await self.conn.commit()
         return cursor.rowcount
 
+    @_serialized_write
     async def set_inactive(self, guild_id_user_id_pairs: list[tuple[str, str]]) -> int:
         query = """
             UPDATE user_handle SET active = 0
@@ -739,6 +782,7 @@ class UserDbConn:
         res = await cursor.fetchone()
         return int(res[0]) if res else None
 
+    @_serialized_write
     async def remove_handle(self, handle: str, guild_id: int) -> int:
         query = """
             DELETE FROM user_handle
@@ -785,6 +829,7 @@ class UserDbConn:
         cursor = await self.conn.execute(query, (guild_id,))
         return await cursor.fetchone()
 
+    @_serialized_write
     async def set_reminder_settings(
         self, guild_id: int, channel_id: int, role_id: int, before: str
     ) -> None:
@@ -795,6 +840,7 @@ class UserDbConn:
         await self.conn.execute(query, (guild_id, channel_id, role_id, before))
         await self.conn.commit()
 
+    @_serialized_write
     async def clear_reminder_settings(self, guild_id: int) -> None:
         query = """
             DELETE FROM reminder WHERE guild_id = ?
@@ -825,6 +871,7 @@ class UserDbConn:
         emo = await cursor.fetchone()
         return (int(cfg[0]), int(emo[0]), int(emo[1]))
 
+    @_serialized_write
     async def add_starboard_emoji(
         self, guild_id: str, emoji: str, threshold: int, color: int
     ) -> int:
@@ -834,6 +881,7 @@ class UserDbConn:
             (guild_id, emoji, threshold, color),
         )
 
+    @_serialized_write
     async def remove_starboard_emoji(self, guild_id: str, emoji: str) -> int:
         cursor = await self.conn.execute(
             """
@@ -846,6 +894,7 @@ class UserDbConn:
         await self.conn.commit()
         return rc
 
+    @_serialized_write
     async def update_starboard_threshold(
         self, guild_id: str, emoji: str, threshold: int
     ) -> int:
@@ -861,6 +910,7 @@ class UserDbConn:
         await self.conn.commit()
         return rc
 
+    @_serialized_write
     async def update_starboard_color(
         self, guild_id: str, emoji: str, color: int
     ) -> int:
@@ -876,6 +926,7 @@ class UserDbConn:
         await self.conn.commit()
         return rc
 
+    @_serialized_write
     async def set_starboard_channel(
         self, guild_id: str, emoji: str, channel_id: str
     ) -> int:
@@ -885,6 +936,7 @@ class UserDbConn:
             (guild_id, emoji, channel_id),
         )
 
+    @_serialized_write
     async def clear_starboard_channel(self, guild_id: str, emoji: str) -> int:
         cursor = await self.conn.execute(
             """
@@ -897,6 +949,7 @@ class UserDbConn:
         await self.conn.commit()
         return rc
 
+    @_serialized_write
     async def add_starboard_message(
         self,
         original_msg_id: str,
@@ -929,6 +982,7 @@ class UserDbConn:
         row = await cursor.fetchone()
         return bool(row)
 
+    @_serialized_write
     async def remove_starboard_message(
         self,
         *,
@@ -1013,6 +1067,7 @@ class UserDbConn:
         cursor = await self.conn.execute(query, (userid, userid, Duel.ONGOING))
         return await cursor.fetchone()
 
+    @_serialized_write
     async def create_duel(
         self,
         challenger: int,
@@ -1044,6 +1099,7 @@ class UserDbConn:
         await self.conn.commit()
         return duelid
 
+    @_serialized_write
     async def cancel_duel(self, duelid: int, status: int) -> int:
         query = """
             UPDATE duel SET status = ? WHERE id = ? AND status = ?
@@ -1056,6 +1112,7 @@ class UserDbConn:
         await self.conn.commit()
         return rc
 
+    @_serialized_write
     async def invalidate_duel(self, duelid: int) -> int:
         query = """
             UPDATE duel SET status = ?
@@ -1069,6 +1126,7 @@ class UserDbConn:
         await self.conn.commit()
         return rc
 
+    @_serialized_write
     async def start_duel(self, duelid: int, start_time: float) -> int:
         query = """
             UPDATE duel SET start_time = ?, status = ?
@@ -1084,6 +1142,7 @@ class UserDbConn:
         await self.conn.commit()
         return rc
 
+    @_serialized_write
     async def complete_duel(
         self,
         duelid: int,
@@ -1112,6 +1171,7 @@ class UserDbConn:
         await self.conn.commit()
         return 1
 
+    @_serialized_write
     async def update_duel_rating(self, userid: int, delta: int) -> int:
         query = """
             UPDATE duelist SET rating = rating + ? WHERE user_id = ?
@@ -1266,6 +1326,7 @@ class UserDbConn:
         cursor = await self.conn.execute(query, (userid,))
         return await cursor.fetchone()
 
+    @_serialized_write
     async def register_duelist(self, userid: int) -> int:
         query = """
             INSERT OR IGNORE INTO duelist (user_id, rating)
@@ -1301,23 +1362,27 @@ class UserDbConn:
         channel_id = await cursor.fetchone()
         return int(channel_id[0]) if channel_id else None
 
+    @_serialized_write
     async def set_rankup_channel(self, guild_id: int, channel_id: int) -> None:
         query = 'INSERT OR REPLACE INTO rankup (guild_id, channel_id) VALUES (?, ?)'
         await self.conn.execute(query, (guild_id, channel_id))
         await self.conn.commit()
 
+    @_serialized_write
     async def clear_rankup_channel(self, guild_id: int) -> int:
         query = 'DELETE FROM rankup WHERE guild_id = ?'
         cursor = await self.conn.execute(query, (guild_id,))
         await self.conn.commit()
         return cursor.rowcount
 
+    @_serialized_write
     async def enable_auto_role_update(self, guild_id: int) -> int:
         query = 'INSERT OR REPLACE INTO auto_role_update (guild_id) VALUES (?)'
         cursor = await self.conn.execute(query, (guild_id,))
         await self.conn.commit()
         return cursor.rowcount
 
+    @_serialized_write
     async def disable_auto_role_update(self, guild_id: int) -> int:
         query = 'DELETE FROM auto_role_update WHERE guild_id = ?'
         cursor = await self.conn.execute(query, (guild_id,))
@@ -1329,6 +1394,7 @@ class UserDbConn:
         cursor = await self.conn.execute(query, (guild_id,))
         return await cursor.fetchone() is not None
 
+    @_serialized_write
     async def reset_status(self, id: int) -> None:
         inactive_query = """
             UPDATE user_handle
@@ -1338,6 +1404,7 @@ class UserDbConn:
         await self.conn.execute(inactive_query, (id,))
         await self.conn.commit()
 
+    @_serialized_write
     async def update_status(self, guild_id: str, active_ids: list[str]) -> int:
         placeholders = ', '.join(['?'] * len(active_ids))
         if not active_ids:
@@ -1354,6 +1421,7 @@ class UserDbConn:
 
     # Rated VC stuff
 
+    @_serialized_write
     async def create_rated_vc(
         self,
         contest_id: int,
@@ -1399,6 +1467,7 @@ class UserDbConn:
             params=(RatedVC.ONGOING,),
         )
 
+    @_serialized_write
     async def mark_rated_vc_result_published(self, vc_id: int, message_id: int) -> None:
         await self.conn.execute(
             'UPDATE rated_vc_result SET message_id = ? WHERE vc_id = ?',
@@ -1428,11 +1497,13 @@ class UserDbConn:
         user_ids = [user.user_id for user in users]
         return user_ids
 
+    @_serialized_write
     async def finish_rated_vc(self, vc_id: int) -> None:
         query = 'UPDATE rated_vcs SET status = ? WHERE id = ? '
         await self.conn.execute(query, (RatedVC.FINISHED, vc_id))
         await self.conn.commit()
 
+    @_serialized_write
     async def update_vc_rating(self, vc_id: int, user_id: str, rating: int) -> None:
         query = """
             INSERT OR REPLACE INTO rated_vc_users (vc_id, user_id, rating)
@@ -1475,6 +1546,7 @@ class UserDbConn:
         )
         return ratings
 
+    @_serialized_write
     async def set_rated_vc_channel(self, guild_id: int, channel_id: int) -> None:
         query = """
             INSERT OR REPLACE INTO rated_vc_settings (guild_id, channel_id)
@@ -1489,6 +1561,7 @@ class UserDbConn:
         channel_id = await cursor.fetchone()
         return int(channel_id[0]) if channel_id else None
 
+    @_serialized_write
     async def remove_last_ratedvc_participation(self, user_id: str) -> int:
         query = 'SELECT MAX(vc_id) AS vc_id FROM rated_vc_users WHERE user_id = ? '
         row = await self._fetchone(
