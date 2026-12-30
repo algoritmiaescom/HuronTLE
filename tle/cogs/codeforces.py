@@ -17,6 +17,7 @@ from tle.util.cache import ContestNotFound, ProblemsetNotCached
 from tle.util.db.user_db_conn import Gitgud
 
 _GITGUD_NO_SKIP_TIME = 3 * 60 * 60
+_RECENCY_HALF_LIFE_SECONDS = 2 * 365.25 * 24 * 60 * 60
 _LEGACY_GITGUD_SCORES = (2, 3, 5, 8, 12, 17, 23)
 _GITGUD_MIN_DELTA = min(constants.GITGUD_POINTS_BY_DELTA)
 _GITGUD_MAX_DELTA = max(constants.GITGUD_POINTS_BY_DELTA)
@@ -137,6 +138,22 @@ class Codeforces(commands.Cog):
         embed = discord.Embed(title=title, url=problem.url, description=desc)
         await ctx.send(f'Challenge problem for `{handle}`', embed=embed)
 
+    def _pick_recency_weighted_problem(
+        self, problems: Sequence[cf.Problem]
+    ) -> cf.Problem:
+        timestamps = [
+            self.bot.cf_cache.contest_cache.get_contest(
+                problem.contestId
+            ).startTimeSeconds
+            or 0
+            for problem in problems
+        ]
+        latest = max(timestamps)
+        weights = [
+            0.5 ** ((latest - ts) / _RECENCY_HALF_LIFE_SECONDS) for ts in timestamps
+        ]
+        return random.choices(problems, weights=weights, k=1)[0]
+
     @commands.hybrid_command(
         brief='Upsolve a problem',
         usage='[number|random|lowest|highest] [min_limit [max_limit]]',
@@ -145,8 +162,9 @@ class Codeforces(commands.Cog):
             'Choose a number from the list, use random for any eligible problem '
             f'within {_format_delta(_GITGUD_MIN_DELTA)} to '
             f'{_format_delta(_GITGUD_MAX_DELTA)} rating points, or use lowest / '
-            'highest to pick randomly among the lowest- or highest-rated '
-            'eligible problems.\n'
+            'highest to pick among the lowest- or highest-rated eligible '
+            'problems. Random, lowest, and highest favor more recent problems '
+            '(exponential decay with a 2-year half-life).\n'
             'Optionally filter by delta range: pass min_limit and max_limit '
             '(or a single delta with random/lowest/highest) with the prefix '
             'command, or set min_limit and/or max_limit independently in the '
@@ -240,7 +258,7 @@ class Codeforces(commands.Cog):
                 candidates = [
                     prob for prob in candidates if prob.rating == target_rating
                 ]
-            problem = random.choice(candidates)
+            problem = self._pick_recency_weighted_problem(candidates)
             await self._gitgud(ctx, handle, problem, problem.rating - rating)
             return
 
@@ -462,6 +480,8 @@ class Codeforces(commands.Cog):
             'With no arguments, picks an eligible problem within '
             f'{_format_delta(_GITGUD_MIN_DELTA)} to '
             f'{_format_delta(_GITGUD_MAX_DELTA)} rating points.\n'
+            'Selection favors more recent problems (exponential decay with a '
+            '2-year half-life).\n'
             'Pass a single delta (e.g. ;gitgud 0) for an exact offset, or '
             'min_limit and max_limit for a range. In the slash command, '
             'min_limit and max_limit can be set independently.\n' + _GITGUD_SCORING_HELP
@@ -505,16 +525,7 @@ class Codeforces(commands.Cog):
         if not problems:
             raise CodeforcesCogError('No problem to assign')
 
-        problems.sort(
-            key=lambda problem: (
-                self.bot.cf_cache.contest_cache.get_contest(
-                    problem.contestId
-                ).startTimeSeconds
-            )
-        )
-
-        choice = max(random.randrange(len(problems)) for _ in range(2))
-        problem = problems[choice]
+        problem = self._pick_recency_weighted_problem(problems)
         await self._gitgud(ctx, handle, problem, problem.rating - rating)
 
     @commands.hybrid_command(

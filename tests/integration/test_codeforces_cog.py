@@ -6,7 +6,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import discord
 import pytest
 
-from tle.cogs.codeforces import Codeforces, CodeforcesCogError
+from tle.cogs.codeforces import (
+    _RECENCY_HALF_LIFE_SECONDS,
+    Codeforces,
+    CodeforcesCogError,
+)
 from tle.util.cache import ContestNotFound
 from tle.util.codeforces_api import Contest, Member, Party, Problem, Submission, User
 from tle.util.db.user_db_conn import Gitgud
@@ -304,11 +308,13 @@ async def test_upsolve_random_uses_all_eligible_problems(cog_env):
             'tle.util.codeforces_api.user.status',
             AsyncMock(return_value=[participation]),
         ),
-        patch('tle.cogs.codeforces.random.choice', return_value=eligible[-1]) as choose,
+        patch(
+            'tle.cogs.codeforces.random.choices', return_value=[eligible[-1]]
+        ) as choose,
     ):
         await Codeforces.upsolve.callback(cog, ctx, 'RANDOM')
 
-    choose.assert_called_once_with(eligible)
+    choose.assert_called_once_with(eligible, weights=[1.0] * len(eligible), k=1)
     active = await bot.user_db.check_challenge(ctx.author.id)
     assert active[2] == eligible[-1].name
     assert active[-1] == 500
@@ -358,13 +364,13 @@ async def test_gitgud_default_range_samples_eligible_problems_and_stores_actual_
             side_effect=lambda cid, _: cid == 2,
         ),
         patch(
-            'tle.cogs.codeforces.random.randrange', return_value=selected_index
-        ) as randrange,
+            'tle.cogs.codeforces.random.choices',
+            return_value=[eligible[selected_index]],
+        ) as choose,
     ):
         await Codeforces.gitgud.callback(cog, ctx)
 
-    assert randrange.call_count == 2
-    assert all(call.args == (len(eligible),) for call in randrange.call_args_list)
+    choose.assert_called_once_with(eligible, weights=[1.0] * len(eligible), k=1)
     problem = eligible[selected_index]
     active = await bot.user_db.check_challenge(ctx.author.id)
     assert active[2] == problem.name
@@ -451,13 +457,21 @@ async def test_gitgud_range_filtering_prefix_and_slash(
         patch('tle.util.codeforces_common.is_nonstandard_problem', return_value=False),
         patch('tle.util.codeforces_common.is_contest_writer', return_value=False),
         patch(
-            'tle.cogs.codeforces.random.randrange',
-            side_effect=[0, len(expected_names) - 1],
-        ) as randrange,
+            'tle.cogs.codeforces.random.choices',
+            side_effect=lambda seq, weights, k: [seq[-1]],
+        ) as choose,
     ):
         await Codeforces.gitgud.callback(cog, ctx, min_limit, max_limit)
 
-    assert all(call.args == (len(expected_names),) for call in randrange.call_args_list)
+    candidates = choose.call_args.args[0]
+    weights = choose.call_args.kwargs['weights']
+    assert [p.name for p in candidates] == expected_names
+    assert choose.call_args.kwargs['k'] == 1
+    assert len(weights) == len(expected_names)
+    assert all(
+        earlier < later for earlier, later in zip(weights, weights[1:], strict=False)
+    )
+    assert weights[-1] == pytest.approx(1.0)
     active = await bot.user_db.check_challenge(ctx.author.id)
     assert active[2] == expected_names[-1]
     chosen = next(
@@ -592,13 +606,16 @@ async def test_upsolve_random_range_prefix_and_slash(
             AsyncMock(return_value=[participation]),
         ),
         patch(
-            'tle.cogs.codeforces.random.choice', side_effect=lambda seq: seq[-1]
+            'tle.cogs.codeforces.random.choices',
+            side_effect=lambda seq, weights, k: [seq[-1]],
         ) as choose,
     ):
         await Codeforces.upsolve.callback(cog, ctx, choice, min_limit, max_limit)
 
     candidates = choose.call_args.args[0]
     assert [p.name for p in candidates] == expected_names
+    assert choose.call_args.kwargs['weights'] == [1.0] * len(expected_names)
+    assert choose.call_args.kwargs['k'] == 1
     active = await bot.user_db.check_challenge(ctx.author.id)
     assert active[2] == expected_names[-1]
     chosen = next(p for p in problems if p.name == expected_names[-1])
@@ -705,13 +722,16 @@ async def test_upsolve_lowest_and_highest_pick_randomly_among_extremes(
         ),
         patch('tle.util.codeforces_api.user.status', AsyncMock(return_value=subs)),
         patch(
-            'tle.cogs.codeforces.random.choice', side_effect=lambda seq: seq[-1]
+            'tle.cogs.codeforces.random.choices',
+            side_effect=lambda seq, weights, k: [seq[-1]],
         ) as choose,
     ):
         await Codeforces.upsolve.callback(cog, ctx, choice)
 
     candidates = choose.call_args.args[0]
     assert [p.name for p in candidates] == expected_names
+    assert choose.call_args.kwargs['weights'] == [1.0] * len(expected_names)
+    assert choose.call_args.kwargs['k'] == 1
     active = await bot.user_db.check_challenge(ctx.author.id)
     assert active[2] == expected_names[-1]
     assert active[-1] == expected_delta
@@ -763,13 +783,16 @@ async def test_upsolve_lowest_and_highest_with_delta_ranges(
             AsyncMock(return_value=[participation]),
         ),
         patch(
-            'tle.cogs.codeforces.random.choice', side_effect=lambda seq: seq[0]
+            'tle.cogs.codeforces.random.choices',
+            side_effect=lambda seq, weights, k: [seq[0]],
         ) as choose,
     ):
         await Codeforces.upsolve.callback(cog, ctx, choice, min_limit, max_limit)
 
     candidates = choose.call_args.args[0]
     assert [p.name for p in candidates] == expected_names
+    assert choose.call_args.kwargs['weights'] == [1.0] * len(expected_names)
+    assert choose.call_args.kwargs['k'] == 1
     active = await bot.user_db.check_challenge(ctx.author.id)
     assert active[2] == expected_names[0]
     assert active[-1] == expected_delta
@@ -810,6 +833,176 @@ async def test_no_problems_in_selected_subrange(cog_env):
                 await Codeforces.upsolve.callback(cog, ctx, choice, 200, 400)
 
 
+async def test_recency_weights_follow_two_year_half_life(cog_env):
+    cog, _, bot, _ = cog_env
+    half_life = int(_RECENCY_HALF_LIFE_SECONDS)
+    base = 1_700_000_000
+    contests = {
+        1: _make_contest(id=1, name='Oldest', start=base - 2 * half_life),
+        2: _make_contest(id=2, name='Middle', start=base - half_life),
+        3: _make_contest(id=3, name='Newest', start=base),
+    }
+    bot.cf_cache.contest_cache.get_contest.side_effect = lambda cid: contests[cid]
+    problems = [
+        _make_problem(contestId=1, name='4y old', rating=3000),
+        _make_problem(contestId=2, name='2y old', rating=3000),
+        _make_problem(contestId=3, name='Latest', rating=3000),
+    ]
+
+    with patch(
+        'tle.cogs.codeforces.random.choices',
+        side_effect=lambda seq, weights, k: [seq[-1]],
+    ) as choose:
+        picked = cog._pick_recency_weighted_problem(problems)
+
+    assert picked == problems[-1]
+    assert choose.call_args.args[0] == problems
+    assert choose.call_args.kwargs['k'] == 1
+    assert choose.call_args.kwargs['weights'] == pytest.approx([0.25, 0.5, 1.0])
+
+
+async def test_gitgud_recency_weights_with_and_without_range_filter(cog_env):
+    cog, ctx, bot, _ = cog_env
+    half_life = int(_RECENCY_HALF_LIFE_SECONDS)
+    base = 1_700_000_000
+    contests = {
+        1: _make_contest(id=1, name='4y old', start=base - 2 * half_life),
+        2: _make_contest(id=2, name='2y old', start=base - half_life),
+        3: _make_contest(id=3, name='Latest', start=base),
+    }
+    bot.cf_cache.contest_cache.get_contest.side_effect = lambda cid: contests[cid]
+    bot.cf_cache.problem_cache.problems = [
+        _make_problem(contestId=1, name='Old -200', rating=2800),
+        _make_problem(contestId=2, name='Mid 0', rating=3000),
+        _make_problem(contestId=3, name='New +200', rating=3200),
+    ]
+
+    with (
+        patch(
+            'tle.util.codeforces_common.resolve_handles',
+            AsyncMock(return_value=('tourist',)),
+        ),
+        patch('tle.util.codeforces_api.user.status', AsyncMock(return_value=[])),
+        patch('tle.util.codeforces_common.is_nonstandard_problem', return_value=False),
+        patch('tle.util.codeforces_common.is_contest_writer', return_value=False),
+        patch(
+            'tle.cogs.codeforces.random.choices',
+            side_effect=lambda seq, weights, k: [seq[-1]],
+        ) as choose,
+    ):
+        await Codeforces.gitgud.callback(cog, ctx)
+        assert [p.name for p in choose.call_args.args[0]] == [
+            'Old -200',
+            'Mid 0',
+            'New +200',
+        ]
+        assert choose.call_args.kwargs['weights'] == pytest.approx([0.25, 0.5, 1.0])
+
+        # Clear active challenge and test filtered subrange [-200, 0]
+        active = await bot.user_db.check_challenge(ctx.author.id)
+        await bot.user_db.skip_challenge(ctx.author.id, active[0], Gitgud.NOGUD)
+        await Codeforces.gitgud.callback(cog, ctx, -200, 0)
+        assert [p.name for p in choose.call_args.args[0]] == ['Old -200', 'Mid 0']
+        assert choose.call_args.kwargs['weights'] == pytest.approx([0.5, 1.0])
+
+
+@pytest.mark.parametrize(
+    (
+        'choice',
+        'min_limit',
+        'max_limit',
+        'expected_names',
+        'expected_weights',
+    ),
+    [
+        (
+            'random',
+            None,
+            None,
+            ['New +200', 'New -200', 'Mid +200', 'Mid -200', 'Old +200', 'Old -200'],
+            [1.0, 1.0, 0.5, 0.5, 0.25, 0.25],
+        ),
+        (
+            'random',
+            -200,
+            -200,
+            ['New -200', 'Mid -200', 'Old -200'],
+            [1.0, 0.5, 0.25],
+        ),
+        (
+            'lowest',
+            None,
+            None,
+            ['New -200', 'Mid -200', 'Old -200'],
+            [1.0, 0.5, 0.25],
+        ),
+        (
+            'highest',
+            None,
+            None,
+            ['New +200', 'Mid +200', 'Old +200'],
+            [1.0, 0.5, 0.25],
+        ),
+        (
+            'lowest',
+            100,
+            300,
+            ['New +200', 'Mid +200', 'Old +200'],
+            [1.0, 0.5, 0.25],
+        ),
+        (
+            'highest',
+            -300,
+            -100,
+            ['New -200', 'Mid -200', 'Old -200'],
+            [1.0, 0.5, 0.25],
+        ),
+    ],
+)
+async def test_upsolve_recency_weights_for_random_lowest_and_highest(
+    cog_env, choice, min_limit, max_limit, expected_names, expected_weights
+):
+    cog, ctx, bot, _ = cog_env
+    half_life = int(_RECENCY_HALF_LIFE_SECONDS)
+    base = 1_700_000_000
+    contests = {
+        1: _make_contest(id=1, name='4y old', start=base - 2 * half_life),
+        2: _make_contest(id=2, name='2y old', start=base - half_life),
+        3: _make_contest(id=3, name='Latest', start=base),
+    }
+    bot.cf_cache.contest_cache.get_contest.side_effect = lambda cid: contests[cid]
+    bot.cf_cache.problem_cache.problems = [
+        _make_problem(contestId=3, index='B', name='New +200', rating=3200),
+        _make_problem(contestId=3, index='A', name='New -200', rating=2800),
+        _make_problem(contestId=2, index='B', name='Mid +200', rating=3200),
+        _make_problem(contestId=2, index='A', name='Mid -200', rating=2800),
+        _make_problem(contestId=1, index='B', name='Old +200', rating=3200),
+        _make_problem(contestId=1, index='A', name='Old -200', rating=2800),
+    ]
+    subs = [
+        _make_submission(_make_problem(contestId=cid, name=f'Solved {cid}'))
+        for cid in (1, 2, 3)
+    ]
+
+    with (
+        patch(
+            'tle.util.codeforces_common.resolve_handles',
+            AsyncMock(return_value=('tourist',)),
+        ),
+        patch('tle.util.codeforces_api.user.status', AsyncMock(return_value=subs)),
+        patch(
+            'tle.cogs.codeforces.random.choices',
+            side_effect=lambda seq, weights, k: [seq[0]],
+        ) as choose,
+    ):
+        await Codeforces.upsolve.callback(cog, ctx, choice, min_limit, max_limit)
+
+    candidates = choose.call_args.args[0]
+    assert [p.name for p in candidates] == expected_names
+    assert choose.call_args.kwargs['weights'] == pytest.approx(expected_weights)
+    assert choose.call_args.kwargs['k'] == 1
+
+
 def test_help_texts_reflect_delta_range_and_options():
     assert 'min_limit' in Codeforces.gitgud.usage
     assert 'max_limit' in Codeforces.gitgud.usage
@@ -819,6 +1012,7 @@ def test_help_texts_reflect_delta_range_and_options():
     assert '-500' in Codeforces.gitgud.help
     assert '+500' in Codeforces.gitgud.help
     assert '89' in Codeforces.gitgud.help
+    assert '2-year half-life' in Codeforces.gitgud.help
 
     assert 'min_limit' in Codeforces.upsolve.usage
     assert 'max_limit' in Codeforces.upsolve.usage
@@ -830,6 +1024,7 @@ def test_help_texts_reflect_delta_range_and_options():
     assert '-500' in Codeforces.upsolve.help
     assert '+500' in Codeforces.upsolve.help
     assert '89' in Codeforces.upsolve.help
+    assert '2-year half-life' in Codeforces.upsolve.help
 
 
 # --- active_challenge ---
