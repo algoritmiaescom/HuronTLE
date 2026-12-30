@@ -1,9 +1,11 @@
 import datetime
+import math
 import random
 from collections import defaultdict
 from collections.abc import Sequence
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 
 from tle import constants
@@ -46,10 +48,189 @@ _GITGUD_SCORING_HELP = '\n'.join(
     )
 )
 _UPSOLVE_PAGE_SIZE = 10
+_POOL_PAGE_SIZE = 10
+_POOL_MIN_COUNT = 1
+_POOL_MAX_SIZE = 100
+_POOL_DEFAULT_COUNT = 10
+_POOL_DEFAULT_UPSOLVE_PCT = 0
 
 
 class CodeforcesCogError(commands.CommandError):
     pass
+
+
+class FillPoolModal(discord.ui.Modal, title='Fill Problem Pool'):
+    count_input: discord.ui.Label['FillPoolModal'] = discord.ui.Label(
+        text=f'Problems to add ({_POOL_MIN_COUNT}-{_POOL_MAX_SIZE})',
+        description=(
+            'Number of new problems to add to your pool '
+            f'(max total pool size: {_POOL_MAX_SIZE}).'
+        ),
+        component=discord.ui.TextInput(
+            default=str(_POOL_DEFAULT_COUNT),
+            placeholder=str(_POOL_DEFAULT_COUNT),
+            required=False,
+            max_length=4,
+        ),
+    )
+    upsolve_pct_input: discord.ui.Label['FillPoolModal'] = discord.ui.Label(
+        text='Problems from available upsolving (%)',
+        description=(
+            'What percentage of the new problems should be taken from your '
+            'available upsolving (0-100)?'
+        ),
+        component=discord.ui.TextInput(
+            default=str(_POOL_DEFAULT_UPSOLVE_PCT),
+            placeholder=str(_POOL_DEFAULT_UPSOLVE_PCT),
+            required=False,
+            max_length=4,
+        ),
+    )
+    replace_input: discord.ui.Label['FillPoolModal'] = discord.ui.Label(
+        text='Replace existing pool?',
+        description='Choose whether to replace all problems currently in your pool.',
+        component=discord.ui.Select(
+            options=[
+                discord.SelectOption(
+                    label='No',
+                    value='no',
+                    description='Keep existing problems and add new ones',
+                    default=True,
+                ),
+                discord.SelectOption(
+                    label='Yes',
+                    value='yes',
+                    description='Replace all problems currently in your pool',
+                ),
+            ],
+            required=False,
+        ),
+    )
+    min_limit_input: discord.ui.Label['FillPoolModal'] = discord.ui.Label(
+        text=(
+            f'Minimum delta ({_format_delta(_GITGUD_MIN_DELTA)} '
+            f'to {_format_delta(_GITGUD_MAX_DELTA)})'
+        ),
+        description=(
+            'Lower rating offset relative to your rounded rating (multiple of 100).'
+        ),
+        component=discord.ui.TextInput(
+            default=_format_delta(_GITGUD_MIN_DELTA),
+            placeholder=_format_delta(_GITGUD_MIN_DELTA),
+            required=False,
+            max_length=6,
+        ),
+    )
+    max_limit_input: discord.ui.Label['FillPoolModal'] = discord.ui.Label(
+        text=(
+            f'Maximum delta ({_format_delta(_GITGUD_MIN_DELTA)} '
+            f'to {_format_delta(_GITGUD_MAX_DELTA)})'
+        ),
+        description=(
+            'Upper rating offset relative to your rounded rating (multiple of 100).'
+        ),
+        component=discord.ui.TextInput(
+            default=_format_delta(_GITGUD_MAX_DELTA),
+            placeholder=_format_delta(_GITGUD_MAX_DELTA),
+            required=False,
+            max_length=6,
+        ),
+    )
+
+    def __init__(self, cog: 'Codeforces') -> None:
+        super().__init__()
+        self.cog = cog
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        user_id = interaction.user.id
+        active = cf_common.active_groups['gitgud']
+        if user_id in active:
+            await interaction.response.send_message(
+                embed=discord_common.embed_alert(
+                    'You already have a challenge command running.'
+                ),
+                ephemeral=True,
+            )
+            return
+
+        active.add(user_id)
+        try:
+            await interaction.response.defer()
+
+            count_field = self.count_input.component
+            upsolve_field = self.upsolve_pct_input.component
+            replace_field = self.replace_input.component
+            min_field = self.min_limit_input.component
+            max_field = self.max_limit_input.component
+            assert isinstance(count_field, discord.ui.TextInput)
+            assert isinstance(upsolve_field, discord.ui.TextInput)
+            assert isinstance(replace_field, discord.ui.Select)
+            assert isinstance(min_field, discord.ui.TextInput)
+            assert isinstance(max_field, discord.ui.TextInput)
+
+            raw_count = count_field.value.strip()
+            raw_upsolve_pct = upsolve_field.value.strip()
+            raw_min = min_field.value.strip()
+            raw_max = max_field.value.strip()
+
+            try:
+                count = int(raw_count) if raw_count else _POOL_DEFAULT_COUNT
+            except ValueError as error:
+                raise CodeforcesCogError(
+                    f'Count must be an integer between {_POOL_MIN_COUNT} '
+                    f'and {_POOL_MAX_SIZE}.'
+                ) from error
+
+            try:
+                upsolve_pct = (
+                    int(raw_upsolve_pct)
+                    if raw_upsolve_pct
+                    else _POOL_DEFAULT_UPSOLVE_PCT
+                )
+            except ValueError as error:
+                raise CodeforcesCogError(
+                    'Upsolve percentage must be an integer between 0 and 100.'
+                ) from error
+
+            selected_replace = replace_field.values[0] if replace_field.values else 'no'
+            replace = selected_replace == 'yes'
+
+            try:
+                min_limit = int(raw_min) if raw_min else None
+                max_limit = int(raw_max) if raw_max else None
+            except ValueError as error:
+                raise CodeforcesCogError(
+                    'Delta limits must be integers (multiples of 100).'
+                ) from error
+
+            lower, upper = self.cog._resolve_delta_bounds(
+                min_limit, max_limit, single_as_exact=False
+            )
+
+            handle = await self.cog.bot.user_db.get_handle(
+                user_id, interaction.guild_id
+            )
+            if handle is None:
+                raise cf_common.HandleNotRegisteredError(interaction.user)
+
+            embed = await self.cog._execute_fillpool(
+                user_id=user_id,
+                handle=handle,
+                count=count,
+                upsolve_pct=upsolve_pct,
+                replace=replace,
+                lower=lower,
+                upper=upper,
+            )
+            await interaction.followup.send(embed=embed)
+        except (
+            CodeforcesCogError,
+            cf_common.ResolveHandleError,
+            cf.CodeforcesApiError,
+        ) as error:
+            await interaction.followup.send(embed=discord_common.embed_alert(error))
+        finally:
+            active.discard(user_id)
 
 
 class Codeforces(commands.Cog):
@@ -68,12 +249,18 @@ class Codeforces(commands.Cog):
                 f'Delta must range from {min(scoring)} to {max(scoring)}.'
             )
 
+    @staticmethod
+    def _clamp_delta(delta: int) -> int:
+        scoring = constants.GITGUD_POINTS_BY_DELTA
+        return min(scoring, key=lambda key: abs(key - delta))
+
     @classmethod
-    def _resolve_delta_range(
+    def _resolve_delta_bounds(
         cls,
-        ctx: commands.Context,
         min_limit: int | None,
         max_limit: int | None,
+        *,
+        single_as_exact: bool,
     ) -> tuple[int, int]:
         scoring = constants.GITGUD_POINTS_BY_DELTA
         min_allowed = min(scoring)
@@ -82,7 +269,7 @@ class Codeforces(commands.Cog):
         if min_limit is None and max_limit is None:
             return min_allowed, max_allowed
 
-        if ctx.interaction is None:
+        if single_as_exact:
             if max_limit is None:
                 assert min_limit is not None
                 lower = upper = min_limit
@@ -100,6 +287,17 @@ class Codeforces(commands.Cog):
                 'Minimum delta cannot be greater than maximum delta.'
             )
         return lower, upper
+
+    @classmethod
+    def _resolve_delta_range(
+        cls,
+        ctx: commands.Context,
+        min_limit: int | None,
+        max_limit: int | None,
+    ) -> tuple[int, int]:
+        return cls._resolve_delta_bounds(
+            min_limit, max_limit, single_as_exact=ctx.interaction is None
+        )
 
     async def _validate_gitgud_status(
         self, ctx: commands.Context, delta: int | None
@@ -153,6 +351,372 @@ class Codeforces(commands.Cog):
             0.5 ** ((latest - ts) / _RECENCY_HALF_LIFE_SECONDS) for ts in timestamps
         ]
         return random.choices(problems, weights=weights, k=1)[0]
+
+    def _sample_recency_weighted_problems(
+        self, problems: Sequence[cf.Problem], k: int
+    ) -> list[cf.Problem]:
+        if k <= 0 or not problems:
+            return []
+        if k >= len(problems):
+            return list(problems)
+        timestamps = [
+            self.bot.cf_cache.contest_cache.get_contest(
+                problem.contestId
+            ).startTimeSeconds
+            or 0
+            for problem in problems
+        ]
+        latest = max(timestamps)
+        weights = [
+            0.5 ** ((latest - ts) / _RECENCY_HALF_LIFE_SECONDS) for ts in timestamps
+        ]
+        keyed = [
+            (math.log(max(random.random(), 1e-300)) / weight, problem)
+            for weight, problem in zip(weights, problems, strict=True)
+        ]
+        keyed.sort(key=lambda item: item[0], reverse=True)
+        return [problem for _, problem in keyed[:k]]
+
+    async def _load_clean_pool(
+        self, user_id: int, solved_ok: set[str]
+    ) -> list[cf.Problem]:
+        rows = await self.bot.user_db.get_pool(user_id)
+        if not rows:
+            return []
+
+        solved_in_pool = [
+            row.problem_name for row in rows if row.problem_name in solved_ok
+        ]
+        if solved_in_pool:
+            await self.bot.user_db.remove_from_pool(user_id, solved_in_pool)
+
+        problem_by_name = self.bot.cf_cache.problem_cache.problem_by_name
+        pool_problems: list[cf.Problem] = []
+        seen: set[str] = set()
+        for row in rows:
+            name = row.problem_name
+            if name in solved_ok or name in seen:
+                continue
+            prob = problem_by_name.get(name)
+            if prob is None or prob.rating is None:
+                continue
+            seen.add(name)
+            pool_problems.append(prob)
+
+        pool_problems.sort(
+            key=lambda problem: (
+                self.bot.cf_cache.contest_cache.get_contest(
+                    problem.contestId
+                ).startTimeSeconds
+                or 0
+            ),
+            reverse=True,
+        )
+        return pool_problems
+
+    async def _execute_fillpool(
+        self,
+        *,
+        user_id: int,
+        handle: str,
+        count: int,
+        upsolve_pct: int,
+        replace: bool,
+        lower: int,
+        upper: int,
+    ) -> discord.Embed:
+        if not _POOL_MIN_COUNT <= count <= _POOL_MAX_SIZE:
+            raise CodeforcesCogError(
+                f'Count must be between {_POOL_MIN_COUNT} and {_POOL_MAX_SIZE}.'
+            )
+        if not 0 <= upsolve_pct <= 100:
+            raise CodeforcesCogError('Upsolve percentage must be between 0 and 100.')
+
+        user = await self.bot.user_db.fetch_cf_user(handle)
+        rating = round(user.effective_rating, -2)
+        submissions = await cf.user.status(handle=handle)
+        solved_ok = {sub.problem.name for sub in submissions if sub.verdict == 'OK'}
+        attempted = {sub.problem.name for sub in submissions}
+
+        existing_rows = await self.bot.user_db.get_pool(user_id)
+        solved_in_pool = [
+            row.problem_name for row in existing_rows if row.problem_name in solved_ok
+        ]
+        unsolved_rows = [
+            row for row in existing_rows if row.problem_name not in solved_ok
+        ]
+
+        if not replace:
+            remaining_capacity = _POOL_MAX_SIZE - len(unsolved_rows)
+            if count > remaining_capacity:
+                raise CodeforcesCogError(
+                    f'Pool currently has {len(unsolved_rows)}/{_POOL_MAX_SIZE} '
+                    f'problems; you can add at most {remaining_capacity} more '
+                    '(or set replace to true).'
+                )
+
+        excluded_names: set[str] = (
+            set() if replace else {row.problem_name for row in unsolved_rows}
+        )
+        contests = {
+            sub.contestId
+            for sub in submissions
+            if sub.contestId is not None
+            and sub.author.participantType
+            in ('CONTESTANT', 'VIRTUAL', 'OUT_OF_COMPETITION')
+        }
+
+        upsolve_candidates: list[cf.Problem] = []
+        seen_upsolve: set[str] = set()
+        for prob in self.bot.cf_cache.problem_cache.problems:
+            if (
+                prob.name not in solved_ok
+                and prob.name not in excluded_names
+                and prob.name not in seen_upsolve
+                and not prob.is_special()
+                and prob.contestId in contests
+                and prob.rating is not None
+                and lower <= prob.rating - rating <= upper
+            ):
+                seen_upsolve.add(prob.name)
+                upsolve_candidates.append(prob)
+
+        upsolve_target = round(count * upsolve_pct / 100)
+        selected_upsolve = self._sample_recency_weighted_problems(
+            upsolve_candidates, upsolve_target
+        )
+        excluded_names.update(prob.name for prob in selected_upsolve)
+
+        general_target = count - len(selected_upsolve)
+        general_candidates: list[cf.Problem] = []
+        seen_general: set[str] = set()
+        for prob in self.bot.cf_cache.problem_cache.problems:
+            if (
+                prob.rating is not None
+                and lower <= prob.rating - rating <= upper
+                and prob.name not in attempted
+                and prob.name not in excluded_names
+                and prob.name not in seen_general
+                and not cf_common.is_nonstandard_problem(prob)
+                and (
+                    prob.contestId is None
+                    or not cf_common.is_contest_writer(prob.contestId, handle)
+                )
+            ):
+                seen_general.add(prob.name)
+                general_candidates.append(prob)
+
+        selected_general = self._sample_recency_weighted_problems(
+            general_candidates, general_target
+        )
+        selected = selected_upsolve + selected_general
+
+        if not selected:
+            raise CodeforcesCogError(
+                'No eligible problems found within the search parameters.'
+            )
+
+        if replace:
+            await self.bot.user_db.replace_pool(user_id, selected)
+            final_pool_size = len(selected)
+            cached_final_probs = selected
+        else:
+            await self.bot.user_db.update_pool(user_id, solved_in_pool, selected)
+            final_pool_size = len(unsolved_rows) + len(selected)
+            problem_by_name = self.bot.cf_cache.problem_cache.problem_by_name
+            existing_cached = [
+                prob
+                for row in unsolved_rows
+                if (prob := problem_by_name.get(row.problem_name)) is not None
+                and prob.rating is not None
+            ]
+            cached_final_probs = existing_cached + selected
+
+        ratings = [
+            prob.rating for prob in cached_final_probs if prob.rating is not None
+        ]
+        min_rating, max_rating = min(ratings), max(ratings)
+        rating_range = (
+            str(min_rating)
+            if min_rating == max_rating
+            else f'{min_rating}–{max_rating}'
+        )
+        added_value = (
+            f'{len(selected)} (of {count} requested)'
+            if len(selected) < count
+            else str(len(selected))
+        )
+
+        title = (
+            f'Problem pool replaced for `{handle}`'
+            if replace
+            else f'Problem pool updated for `{handle}`'
+        )
+        embed = discord_common.cf_color_embed(title=title)
+        embed.add_field(name='Problems added', value=added_value, inline=True)
+        embed.add_field(
+            name='Breakdown',
+            value=f'{len(selected_upsolve)} upsolve, {len(selected_general)} general',
+            inline=True,
+        )
+        embed.add_field(
+            name='Delta range',
+            value=_format_delta_range(lower, upper),
+            inline=True,
+        )
+        embed.add_field(
+            name='Current pool size',
+            value=f'{final_pool_size} / {_POOL_MAX_SIZE}',
+            inline=True,
+        )
+        embed.add_field(
+            name='Pool rating range',
+            value=rating_range,
+            inline=True,
+        )
+        return embed
+
+    @commands.hybrid_command(
+        brief='Pick or browse your problem pool',
+        usage='[number|random]',
+        help=(
+            'Browse your personal problem pool or start a challenge from it.\n'
+            'With no arguments, shows a paginated table of your pool with '
+            'ratings (sorted from newest to oldest contest).\n'
+            'Use random to pick uniformly from your pool, or pass a number '
+            'from the list to assign that specific problem (rating is hidden '
+            'in the assigned challenge).\n'
+            'Solving via ;gotgud awards standard points (clamped to the '
+            'nearest scoring limit if your rating changed) and removes the '
+            'problem from your pool. Problems solved directly on Codeforces '
+            'are removed automatically. Skipping with ;nogud keeps the '
+            'problem in your pool unless it was replaced with ;fillpool.\n'
+            + _GITGUD_SCORING_HELP
+        ),
+    )
+    @cf_common.user_guard(group='gitgud')
+    async def pool(
+        self,
+        ctx: commands.Context,
+        choice: str | None = None,
+    ) -> None:
+        choice_mode = choice.casefold() if choice is not None else None
+        is_random = choice_mode == 'random'
+        position: int | None = None
+        if choice is not None and not is_random:
+            try:
+                position = int(choice)
+            except ValueError as error:
+                raise CodeforcesCogError(
+                    'Choose a problem number or use random.'
+                ) from error
+
+        active_message = await self._active_challenge_message(ctx.message.author.id)
+        if active_message is not None:
+            await ctx.send(active_message)
+
+        (handle,) = await cf_common.resolve_handles(
+            ctx, self.converter, ('!' + str(ctx.author),)
+        )
+        user = await self.bot.user_db.fetch_cf_user(handle)
+        rating = round(user.effective_rating, -2)
+        submissions = await cf.user.status(handle=handle)
+        solved_ok = {sub.problem.name for sub in submissions if sub.verdict == 'OK'}
+        pool_problems = await self._load_clean_pool(ctx.message.author.id, solved_ok)
+
+        if not pool_problems:
+            raise CodeforcesCogError(
+                'Your problem pool is empty. Use ;fillpool to add problems.'
+            )
+
+        if active_message is None and is_random:
+            problem = random.choice(pool_problems)
+            delta = self._clamp_delta(problem.rating - rating)
+            await self._gitgud(ctx, handle, problem, delta)
+            return
+
+        if active_message is None and position is not None:
+            if 1 <= position <= len(pool_problems):
+                problem = pool_problems[position - 1]
+                delta = self._clamp_delta(problem.rating - rating)
+                await self._gitgud(ctx, handle, problem, delta)
+                return
+
+        indexed_problems = list(enumerate(pool_problems, start=1))
+        title = f'Select a problem from your pool (1-{len(pool_problems)}):'
+        pages = []
+        for chunk in paginator.chunkify(indexed_problems, _POOL_PAGE_SIZE):
+            description = '\n'.join(
+                f'{number}: [{problem.name}]({problem.url}) [{problem.rating}]'
+                for number, problem in chunk
+            )
+            embed = discord_common.cf_color_embed(title=title, description=description)
+            pages.append((None, embed))
+        await paginator.paginate(
+            ctx.channel,
+            pages,
+            wait_time=5 * 60,
+            set_pagenum_footers=True,
+            ctx=ctx,
+        )
+
+    @commands.command(
+        brief='Fill or replace your problem pool',
+        usage='[count] [upsolve_pct] [replace] [min_limit [max_limit]]',
+        help=(
+            'Fill your personal problem pool with new unique problems.\n'
+            f'count: number of new problems to add ({_POOL_MIN_COUNT}-'
+            f'{_POOL_MAX_SIZE}, default {_POOL_DEFAULT_COUNT}; max total pool '
+            f'size is {_POOL_MAX_SIZE}).\n'
+            'upsolve_pct: percentage (0-100, default 0) taken from your '
+            'available upsolving problems, rounded to the nearest integer; if '
+            'fewer upsolving problems are available, all of them are taken and '
+            'the rest are filled from general eligible problems.\n'
+            'replace: true/false (default false) to replace your existing '
+            'pool.\n'
+            'min_limit / max_limit: optional delta range relative to your '
+            f'rounded rating (default {_format_delta(_GITGUD_MIN_DELTA)} to '
+            f'{_format_delta(_GITGUD_MAX_DELTA)}; pass a single delta for an '
+            'exact offset).\n'
+            'Sampling uses exponential recency weighting (2-year half-life) '
+            'without duplicates and returns a summary without listing the '
+            'problems. Using /fillpool opens a Discord form (Modal).\n'
+            + _GITGUD_SCORING_HELP
+        ),
+    )
+    @cf_common.user_guard(group='gitgud')
+    async def fillpool(
+        self,
+        ctx: commands.Context,
+        count: int = _POOL_DEFAULT_COUNT,
+        upsolve_pct: int = _POOL_DEFAULT_UPSOLVE_PCT,
+        replace: bool = False,
+        min_limit: int | None = None,
+        max_limit: int | None = None,
+    ) -> None:
+        lower, upper = self._resolve_delta_bounds(
+            min_limit, max_limit, single_as_exact=True
+        )
+        (handle,) = await cf_common.resolve_handles(
+            ctx, self.converter, ('!' + str(ctx.author),)
+        )
+        embed = await self._execute_fillpool(
+            user_id=ctx.message.author.id,
+            handle=handle,
+            count=count,
+            upsolve_pct=upsolve_pct,
+            replace=replace,
+            lower=lower,
+            upper=upper,
+        )
+        await ctx.send(embed=embed)
+
+    @app_commands.command(
+        name='fillpool',
+        description='Open a form to fill or replace your personal problem pool',
+    )
+    async def fillpool_slash(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(FillPoolModal(self))
 
     @commands.hybrid_command(
         brief='Upsolve a problem',
@@ -503,7 +1067,6 @@ class Codeforces(commands.Cog):
         rating = round(user.effective_rating, -2)
         submissions = await cf.user.status(handle=handle)
         solved = {sub.problem.name for sub in submissions}
-        noguds = await self.bot.user_db.get_noguds(ctx.message.author.id)
 
         problems = [
             prob
@@ -512,7 +1075,6 @@ class Codeforces(commands.Cog):
             and prob.rating - rating in constants.GITGUD_POINTS_BY_DELTA
             and lower <= prob.rating - rating <= upper
             and prob.name not in solved
-            and prob.name not in noguds
         ]
 
         def check(problem: cf.Problem) -> bool:
@@ -638,12 +1200,13 @@ class Codeforces(commands.Cog):
         if name not in solved:
             raise CodeforcesCogError("You haven't completed your challenge.")
 
-        points = constants.GITGUD_POINTS_BY_DELTA[delta]
+        points = constants.GITGUD_POINTS_BY_DELTA[self._clamp_delta(delta)]
         finish_time = int(datetime.datetime.now().timestamp())
         rc = await self.bot.user_db.complete_challenge(
             user_id, challenge_id, finish_time, points
         )
         if rc == 1:
+            await self.bot.user_db.remove_from_pool(user_id, [name])
             duration = cf_common.pretty_time_format(finish_time - issue_time)
             unit = 'point' if points == 1 else 'points'
             await ctx.send(
@@ -652,7 +1215,15 @@ class Codeforces(commands.Cog):
         else:
             await ctx.send('You have already claimed your points')
 
-    @commands.hybrid_command(brief='Skip challenge')
+    @commands.hybrid_command(
+        brief='Skip challenge',
+        help=(
+            'Skip your active challenge after the 3-hour wait period.\n'
+            'Skipped problems are no longer excluded from future challenges, '
+            'and challenges taken from ;pool remain in your pool unless it '
+            'was replaced with ;fillpool.'
+        ),
+    )
     @cf_common.user_guard(group='gitgud')
     async def nogud(self, ctx: commands.Context) -> None:
         await cf_common.resolve_handles(ctx, self.converter, ('!' + str(ctx.author),))

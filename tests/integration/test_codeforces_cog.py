@@ -5,11 +5,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 import pytest
+from discord.ext import commands
 
 from tle.cogs.codeforces import (
     _RECENCY_HALF_LIFE_SECONDS,
     Codeforces,
     CodeforcesCogError,
+    FillPoolModal,
 )
 from tle.util.cache import ContestNotFound
 from tle.util.codeforces_api import Contest, Member, Party, Problem, Submission, User
@@ -105,6 +107,7 @@ async def cog_env(user_db):
 
     cf_cache = MagicMock()
     cf_cache.problem_cache.problems = problems
+    cf_cache.problem_cache.problem_by_name = {p.name: p for p in problems}
     cf_cache.contest_cache.get_contest.return_value = contest
     cf_cache.contest_cache.contest_by_id = {1: contest}
     bot.cf_cache = cf_cache
@@ -321,24 +324,24 @@ async def test_upsolve_random_uses_all_eligible_problems(cog_env):
     assert not ctx.send.await_args.kwargs['embed'].fields
 
 
-@pytest.mark.parametrize('selected_index', [0, 2])
+@pytest.mark.parametrize('selected_index', [0, 3])
 async def test_gitgud_default_range_samples_eligible_problems_and_stores_actual_delta(
     cog_env, selected_index
 ):
     cog, ctx, bot, _ = cog_env
+    skipped = _make_problem(name='Skipped', rating=3000)
     eligible = [
         _make_problem(name='Lower bound', rating=2500),
         _make_problem(name='At rating', rating=3000),
         _make_problem(name='Upper bound', rating=3500),
+        skipped,
     ]
     attempted = _make_problem(name='Attempted', rating=3000)
-    skipped = _make_problem(name='Skipped', rating=3000)
     await bot.user_db.new_challenge(ctx.author.id, 1000, skipped, 0)
     active = await bot.user_db.check_challenge(ctx.author.id)
     await bot.user_db.skip_challenge(ctx.author.id, active[0], Gitgud.NOGUD)
     bot.cf_cache.problem_cache.problems = eligible + [
         attempted,
-        skipped,
         _make_problem(name='Too easy', rating=2400),
         _make_problem(name='Too hard', rating=3600),
         _make_problem(name='Unrated', rating=None),
@@ -1025,6 +1028,558 @@ def test_help_texts_reflect_delta_range_and_options():
     assert '+500' in Codeforces.upsolve.help
     assert '89' in Codeforces.upsolve.help
     assert '2-year half-life' in Codeforces.upsolve.help
+
+    assert Codeforces.pool.app_command is not None
+    assert Codeforces.pool.brief
+    assert 'random' in Codeforces.pool.usage
+    assert 'number' in Codeforces.pool.usage
+    assert 'uniformly' in Codeforces.pool.help.lower()
+    assert ';gotgud' in Codeforces.pool.help
+    assert ';nogud' in Codeforces.pool.help
+    assert ';fillpool' in Codeforces.pool.help
+    assert '89' in Codeforces.pool.help
+
+    assert Codeforces.fillpool.brief
+    assert 'count' in Codeforces.fillpool.usage
+    assert 'upsolve_pct' in Codeforces.fillpool.usage
+    assert 'replace' in Codeforces.fillpool.usage
+    assert 'min_limit' in Codeforces.fillpool.usage
+    assert 'max_limit' in Codeforces.fillpool.usage
+    assert '1-100' in Codeforces.fillpool.help
+    assert '0-100' in Codeforces.fillpool.help
+    assert 'default 10' in Codeforces.fillpool.help
+    assert 'default 0' in Codeforces.fillpool.help
+    assert '/fillpool' in Codeforces.fillpool.help
+    assert 'modal' in Codeforces.fillpool.help.lower()
+    assert '2-year half-life' in Codeforces.fillpool.help
+    assert '89' in Codeforces.fillpool.help
+
+    assert Codeforces.fillpool_slash.name == 'fillpool'
+    assert Codeforces.fillpool_slash.description
+
+    assert Codeforces.nogud.help is not None
+    assert ';pool' in Codeforces.nogud.help
+    assert (
+        'not' in Codeforces.nogud.help.lower()
+        or 'no longer' in Codeforces.nogud.help.lower()
+    )
+
+
+# --- pool & fillpool ---
+
+
+class TestPoolAndFillpool:
+    async def test_commands_register_on_bot_without_conflict(self):
+        intents = discord.Intents.none()
+        bot = commands.Bot(command_prefix=';', intents=intents)
+        cog = Codeforces(bot)
+        await bot.add_cog(cog)
+
+        assert bot.get_command('pool') is not None
+        assert bot.get_command('fillpool') is not None
+        tree_names = {cmd.name for cmd in bot.tree.get_commands()}
+        assert 'pool' in tree_names
+        assert 'fillpool' in tree_names
+
+    def test_clamp_delta_uses_scoring_bounds(self):
+        assert Codeforces._clamp_delta(600) == 500
+        assert Codeforces._clamp_delta(900) == 500
+        assert Codeforces._clamp_delta(-700) == -500
+        assert Codeforces._clamp_delta(200) == 200
+        assert Codeforces._clamp_delta(0) == 0
+
+    async def test_fillpool_defaults_and_summary_embed(self, cog_env):
+        cog, ctx, bot, _ = cog_env
+        problems = [
+            _make_problem(
+                contestId=1, index=str(i), name=f'Gen {i}', rating=2800 + (i % 5) * 100
+            )
+            for i in range(1, 16)
+        ]
+        bot.cf_cache.problem_cache.problems = problems
+        bot.cf_cache.problem_cache.problem_by_name = {p.name: p for p in problems}
+
+        with (
+            patch(
+                'tle.util.codeforces_common.resolve_handles',
+                AsyncMock(return_value=('tourist',)),
+            ),
+            patch('tle.util.codeforces_api.user.status', AsyncMock(return_value=[])),
+            patch(
+                'tle.util.codeforces_common.is_nonstandard_problem', return_value=False
+            ),
+            patch('tle.util.codeforces_common.is_contest_writer', return_value=False),
+        ):
+            await Codeforces.fillpool.callback(cog, ctx)
+
+        rows = await bot.user_db.get_pool(ctx.author.id)
+        assert len(rows) == 10
+        embed = ctx.send.await_args.kwargs['embed']
+        assert embed.description is None
+        fields = {field.name: field.value for field in embed.fields}
+        assert fields['Problems added'] == '10'
+        assert fields['Breakdown'] == '0 upsolve, 10 general'
+        assert fields['Delta range'] == '-500 to +500'
+        assert fields['Current pool size'] == '10 / 100'
+        assert '2800' in fields['Pool rating range']
+
+    async def test_fillpool_upsolve_percentage_rounding_and_fallback(self, cog_env):
+        cog, ctx, bot, _ = cog_env
+        upsolve_probs = [
+            _make_problem(contestId=1, index='A', name='Up 1', rating=3000),
+            _make_problem(contestId=1, index='B', name='Up 2', rating=3100),
+        ]
+        general_probs = [
+            _make_problem(contestId=2, index=str(i), name=f'Gen {i}', rating=3000)
+            for i in range(1, 10)
+        ]
+        all_probs = upsolve_probs + general_probs
+        bot.cf_cache.problem_cache.problems = all_probs
+        bot.cf_cache.problem_cache.problem_by_name = {p.name: p for p in all_probs}
+        participation = _make_submission(
+            _make_problem(contestId=1, index='Z', name='Solved In C1', rating=3000)
+        )
+
+        with (
+            patch(
+                'tle.util.codeforces_common.resolve_handles',
+                AsyncMock(return_value=('tourist',)),
+            ),
+            patch(
+                'tle.util.codeforces_api.user.status',
+                AsyncMock(return_value=[participation]),
+            ),
+            patch(
+                'tle.util.codeforces_common.is_nonstandard_problem', return_value=False
+            ),
+            patch('tle.util.codeforces_common.is_contest_writer', return_value=False),
+        ):
+            # 30% of 5 = 1.5 -> round(1.5) = 2 upsolve + 3 general
+            await Codeforces.fillpool.callback(cog, ctx, 5, 30, True)
+            fields = {
+                f.name: f.value for f in ctx.send.await_args.kwargs['embed'].fields
+            }
+            assert fields['Problems added'] == '5'
+            assert fields['Breakdown'] == '2 upsolve, 3 general'
+
+            # 80% of 5 = 4 upsolve requested, only 2 exist -> takes all 2 + 3 general
+            await Codeforces.fillpool.callback(cog, ctx, 5, 80, True)
+            fields = {
+                f.name: f.value for f in ctx.send.await_args.kwargs['embed'].fields
+            }
+            assert fields['Problems added'] == '5'
+            assert fields['Breakdown'] == '2 upsolve, 3 general'
+            rows = await bot.user_db.get_pool(ctx.author.id)
+            assert len(rows) == 5
+            assert {'Up 1', 'Up 2'}.issubset({r.problem_name for r in rows})
+
+    async def test_fillpool_deduplicates_div1_div2_and_existing(self, cog_env):
+        cog, ctx, bot, _ = cog_env
+        existing = _make_problem(contestId=1, index='A', name='Already In', rating=3000)
+        shared_div1 = _make_problem(
+            contestId=2, index='A', name='Shared Problem', rating=3000
+        )
+        shared_div2 = _make_problem(
+            contestId=3, index='C', name='Shared Problem', rating=3000
+        )
+        other = _make_problem(contestId=4, index='B', name='Unique New', rating=3100)
+        all_probs = [existing, shared_div1, shared_div2, other]
+        bot.cf_cache.problem_cache.problems = all_probs
+        bot.cf_cache.problem_cache.problem_by_name = {p.name: p for p in all_probs}
+        await bot.user_db.add_to_pool(ctx.author.id, [existing])
+
+        with (
+            patch(
+                'tle.util.codeforces_common.resolve_handles',
+                AsyncMock(return_value=('tourist',)),
+            ),
+            patch('tle.util.codeforces_api.user.status', AsyncMock(return_value=[])),
+            patch(
+                'tle.util.codeforces_common.is_nonstandard_problem', return_value=False
+            ),
+            patch('tle.util.codeforces_common.is_contest_writer', return_value=False),
+        ):
+            # Request 5, only 2 unique new problems exist (Shared Problem + Unique New)
+            await Codeforces.fillpool.callback(cog, ctx, 5, 0, False)
+
+        rows = await bot.user_db.get_pool(ctx.author.id)
+        names = [r.problem_name for r in rows]
+        assert len(names) == 3
+        assert set(names) == {'Already In', 'Shared Problem', 'Unique New'}
+        fields = {f.name: f.value for f in ctx.send.await_args.kwargs['embed'].fields}
+        assert fields['Problems added'] == '2 (of 5 requested)'
+        assert fields['Current pool size'] == '3 / 100'
+
+    async def test_fillpool_zero_found_with_replace_true_preserves_existing(
+        self, cog_env
+    ):
+        cog, ctx, bot, _ = cog_env
+        existing = _make_problem(contestId=1, index='A', name='Keep Me', rating=3000)
+        bot.cf_cache.problem_cache.problems = [existing]
+        bot.cf_cache.problem_cache.problem_by_name = {existing.name: existing}
+        await bot.user_db.add_to_pool(ctx.author.id, [existing])
+
+        with (
+            patch(
+                'tle.util.codeforces_common.resolve_handles',
+                AsyncMock(return_value=('tourist',)),
+            ),
+            patch('tle.util.codeforces_api.user.status', AsyncMock(return_value=[])),
+            patch(
+                'tle.util.codeforces_common.is_nonstandard_problem', return_value=False
+            ),
+            patch('tle.util.codeforces_common.is_contest_writer', return_value=False),
+        ):
+            with pytest.raises(CodeforcesCogError, match='No eligible problems found'):
+                await Codeforces.fillpool.callback(cog, ctx, 5, 0, True, 500, 500)
+
+        rows = await bot.user_db.get_pool(ctx.author.id)
+        assert [r.problem_name for r in rows] == ['Keep Me']
+
+    async def test_fillpool_zero_found_with_replace_true_preserves_solved_rows(
+        self, cog_env
+    ):
+        cog, ctx, bot, _ = cog_env
+        solved_in_pool = _make_problem(
+            contestId=1, index='A', name='Solved In Pool', rating=3000
+        )
+        bot.cf_cache.problem_cache.problems = [solved_in_pool]
+        bot.cf_cache.problem_cache.problem_by_name = {
+            solved_in_pool.name: solved_in_pool
+        }
+        await bot.user_db.add_to_pool(ctx.author.id, [solved_in_pool])
+
+        with (
+            patch(
+                'tle.util.codeforces_common.resolve_handles',
+                AsyncMock(return_value=('tourist',)),
+            ),
+            patch(
+                'tle.util.codeforces_api.user.status',
+                AsyncMock(return_value=[_make_submission(solved_in_pool, 'OK')]),
+            ),
+            patch(
+                'tle.util.codeforces_common.is_nonstandard_problem', return_value=False
+            ),
+            patch('tle.util.codeforces_common.is_contest_writer', return_value=False),
+        ):
+            with pytest.raises(CodeforcesCogError, match='No eligible problems found'):
+                await Codeforces.fillpool.callback(cog, ctx, 5, 0, True, 500, 500)
+
+        rows = await bot.user_db.get_pool(ctx.author.id)
+        assert [r.problem_name for r in rows] == ['Solved In Pool']
+
+    async def test_fillpool_enforces_max_total_pool_size_100(self, cog_env):
+        cog, ctx, bot, _ = cog_env
+        existing = [
+            _make_problem(contestId=1, index=str(i), name=f'P{i}', rating=3000)
+            for i in range(1, 96)
+        ]
+        bot.cf_cache.problem_cache.problems = existing
+        bot.cf_cache.problem_cache.problem_by_name = {p.name: p for p in existing}
+        await bot.user_db.add_to_pool(ctx.author.id, existing)
+
+        with (
+            patch(
+                'tle.util.codeforces_common.resolve_handles',
+                AsyncMock(return_value=('tourist',)),
+            ),
+            patch('tle.util.codeforces_api.user.status', AsyncMock(return_value=[])),
+        ):
+            with pytest.raises(CodeforcesCogError, match='at most 5 more'):
+                await Codeforces.fillpool.callback(cog, ctx, 10, 0, False)
+
+    async def test_fillpool_cap_counts_uncached_db_rows(self, cog_env):
+        cog, ctx, bot, _ = cog_env
+        uncached_existing = [
+            _make_problem(contestId=1, index=str(i), name=f'Missing {i}', rating=3000)
+            for i in range(1, 101)
+        ]
+        extra = _make_problem(contestId=2, index='A', name='Extra Problem', rating=3000)
+        # Stored in DB, but absent from problem_cache.problem_by_name
+        await bot.user_db.add_to_pool(ctx.author.id, uncached_existing)
+        bot.cf_cache.problem_cache.problems = [extra]
+        bot.cf_cache.problem_cache.problem_by_name = {extra.name: extra}
+
+        with (
+            patch(
+                'tle.util.codeforces_common.resolve_handles',
+                AsyncMock(return_value=('tourist',)),
+            ),
+            patch('tle.util.codeforces_api.user.status', AsyncMock(return_value=[])),
+            patch(
+                'tle.util.codeforces_common.is_nonstandard_problem', return_value=False
+            ),
+            patch('tle.util.codeforces_common.is_contest_writer', return_value=False),
+        ):
+            with pytest.raises(CodeforcesCogError, match='at most 0 more'):
+                await Codeforces.fillpool.callback(cog, ctx, 1, 0, False)
+
+        assert len(await bot.user_db.get_pool(ctx.author.id)) == 100
+
+    @pytest.mark.parametrize(
+        ('count', 'upsolve_pct', 'match'),
+        [
+            (0, 0, 'Count must be between 1 and 100'),
+            (101, 0, 'Count must be between 1 and 100'),
+            (5, -1, 'Upsolve percentage must be between 0 and 100'),
+            (5, 101, 'Upsolve percentage must be between 0 and 100'),
+        ],
+    )
+    async def test_fillpool_invalid_params(self, cog_env, count, upsolve_pct, match):
+        cog, ctx, _, _ = cog_env
+        with (
+            patch(
+                'tle.util.codeforces_common.resolve_handles',
+                AsyncMock(return_value=('tourist',)),
+            ),
+            pytest.raises(CodeforcesCogError, match=match),
+        ):
+            await Codeforces.fillpool.callback(cog, ctx, count, upsolve_pct)
+
+    async def test_sample_recency_weighted_without_replacement_favors_newer(
+        self, cog_env
+    ):
+        cog, _, bot, _ = cog_env
+        half_life = int(_RECENCY_HALF_LIFE_SECONDS)
+        base = 1_700_000_000
+        contests = {
+            1: _make_contest(id=1, name='Very Old', start=base - 6 * half_life),
+            2: _make_contest(id=2, name='Middle', start=base - half_life),
+            3: _make_contest(id=3, name='Newest', start=base),
+        }
+        bot.cf_cache.contest_cache.get_contest.side_effect = lambda cid: contests[cid]
+        problems = [
+            _make_problem(contestId=1, name='Very Old', rating=3000),
+            _make_problem(contestId=2, name='Middle', rating=3000),
+            _make_problem(contestId=3, name='Newest', rating=3000),
+        ]
+        # With fixed uniform draws of 0.5, log(0.5)/weight ranks strictly by weight desc
+        with patch('tle.cogs.codeforces.random.random', return_value=0.5):
+            sampled = cog._sample_recency_weighted_problems(problems, 2)
+        assert [p.name for p in sampled] == ['Newest', 'Middle']
+
+    async def test_fillpool_slash_opens_modal_and_modal_submit_works(self, cog_env):
+        cog, _, bot, _ = cog_env
+        problems = [
+            _make_problem(contestId=1, index=str(i), name=f'M{i}', rating=3000)
+            for i in range(1, 6)
+        ]
+        bot.cf_cache.problem_cache.problems = problems
+        bot.cf_cache.problem_cache.problem_by_name = {p.name: p for p in problems}
+
+        open_interaction = MagicMock(spec=discord.Interaction)
+        open_interaction.response = MagicMock()
+        open_interaction.response.send_modal = AsyncMock()
+        await Codeforces.fillpool_slash.callback(cog, open_interaction)
+        open_interaction.response.send_modal.assert_awaited_once()
+        modal = open_interaction.response.send_modal.call_args.args[0]
+        assert isinstance(modal, FillPoolModal)
+
+        # Verify modal labels, descriptions, and Select Yes/No payload
+        payload = modal.to_dict()
+        assert len(payload['components']) == 5
+        assert (
+            payload['components'][1]['label'] == 'Problems from available upsolving (%)'
+        )
+        assert 'available upsolving' in payload['components'][1]['description'].lower()
+        assert payload['components'][2]['component']['type'] == 3
+        assert [
+            opt['value'] for opt in payload['components'][2]['component']['options']
+        ] == ['no', 'yes']
+        assert payload['components'][3]['label'].startswith('Minimum delta')
+        assert payload['components'][4]['label'].startswith('Maximum delta')
+
+        modal.count_input.component._value = '3'
+        modal.upsolve_pct_input.component._value = '0'
+        modal.min_limit_input.component._value = '-200'
+        modal.max_limit_input.component._value = '+200'
+
+        submit_interaction = MagicMock(spec=discord.Interaction)
+        submit_interaction.user = MagicMock(spec=discord.Member)
+        submit_interaction.user.id = 12345
+        submit_interaction.guild_id = 1
+        submit_interaction.response = MagicMock()
+        submit_interaction.response.defer = AsyncMock()
+        submit_interaction.followup = MagicMock()
+        submit_interaction.followup.send = AsyncMock()
+
+        modal.replace_input.component._handle_submit(
+            submit_interaction, {'values': ['yes']}, {}
+        )
+
+        with (
+            patch('tle.util.codeforces_api.user.status', AsyncMock(return_value=[])),
+            patch(
+                'tle.util.codeforces_common.is_nonstandard_problem', return_value=False
+            ),
+            patch('tle.util.codeforces_common.is_contest_writer', return_value=False),
+        ):
+            await modal.on_submit(submit_interaction)
+
+        submit_interaction.response.defer.assert_awaited_once()
+        submit_interaction.followup.send.assert_awaited_once()
+        embed = submit_interaction.followup.send.await_args.kwargs['embed']
+        assert 'replaced' in embed.title.lower()
+        fields = {f.name: f.value for f in embed.fields}
+        assert fields['Problems added'] == '3'
+        assert fields['Delta range'] == '-200 to +200'
+        assert fields['Current pool size'] == '3 / 100'
+        assert len(await bot.user_db.get_pool(12345)) == 3
+
+    async def test_pool_table_random_specific_active_gotgud_and_nogud(self, cog_env):
+        cog, ctx, bot, _ = cog_env
+        contests = {
+            1: _make_contest(id=1, name='Older Round', start=1_000_000),
+            2: _make_contest(id=2, name='Newer Round', start=2_000_000),
+        }
+        bot.cf_cache.contest_cache.get_contest.side_effect = lambda cid: contests[cid]
+        old_prob = _make_problem(contestId=1, index='A', name='Old Pool', rating=2900)
+        new_prob = _make_problem(contestId=2, index='B', name='New Pool', rating=3600)
+        direct_solved = _make_problem(
+            contestId=2, index='C', name='Solved Directly', rating=3000
+        )
+        all_probs = [old_prob, new_prob, direct_solved]
+        bot.cf_cache.problem_cache.problems = all_probs
+        bot.cf_cache.problem_cache.problem_by_name = {p.name: p for p in all_probs}
+        await bot.user_db.add_to_pool(ctx.author.id, all_probs)
+
+        direct_ac = _make_submission(direct_solved, verdict='OK')
+
+        with (
+            patch(
+                'tle.util.codeforces_common.resolve_handles',
+                AsyncMock(return_value=('tourist',)),
+            ),
+            patch(
+                'tle.util.codeforces_api.user.status',
+                AsyncMock(return_value=[direct_ac]),
+            ),
+        ):
+            # 1) Table purges direct_solved, sorts newest first, shows rating, no source
+            await Codeforces.pool.callback(cog, ctx)
+            embed = ctx.send.await_args.kwargs['embed']
+            lines = embed.description.splitlines()
+            assert lines[0].startswith('1: [New Pool]')
+            assert '[3600]' in lines[0]
+            assert lines[1].startswith('2: [Old Pool]')
+            assert '[2900]' in lines[1]
+            assert len(lines) == 2
+            assert 'upsolve' not in embed.description.lower()
+            assert 'general' not in embed.description.lower()
+            assert {
+                r.problem_name for r in await bot.user_db.get_pool(ctx.author.id)
+            } == {'New Pool', 'Old Pool'}
+
+            # 2) Pick #1 (New Pool, rating 3600 vs user 3000 -> +600 clamped to +500!)
+            await Codeforces.pool.callback(cog, ctx, '1')
+            active = await bot.user_db.check_challenge(ctx.author.id)
+            assert active[2] == 'New Pool'
+            assert active[-1] == 500
+            assert not ctx.send.await_args.kwargs['embed'].fields
+
+            # 3) Calling ;pool while active shows notice + table without overwriting
+            ctx.send.reset_mock()
+            await Codeforces.pool.callback(cog, ctx, 'random')
+            notice, table = ctx.send.await_args_list
+            assert 'New Pool' in notice.args[0]
+            assert '1: [New Pool]' in table.kwargs['embed'].description
+            assert (await bot.user_db.check_challenge(ctx.author.id))[2] == 'New Pool'
+
+            # 4) Skip via ;nogud (after 3h): records Gitgud.NOGUD and stays in pool
+            fixed_now = datetime.datetime.now() + datetime.timedelta(hours=4)
+            with patch('tle.cogs.codeforces.datetime') as mock_dt:
+                mock_dt.datetime.now.return_value = fixed_now
+                await Codeforces.nogud.callback(cog, ctx)
+            assert await bot.user_db.check_challenge(ctx.author.id) is None
+            assert 'New Pool' in await bot.user_db.get_noguds(ctx.author.id)
+            assert 'New Pool' in {
+                r.problem_name for r in await bot.user_db.get_pool(ctx.author.id)
+            }
+
+            # 5) Pick uniformly with random -> can pick New Pool again
+            with patch(
+                'tle.cogs.codeforces.random.choice', return_value=new_prob
+            ) as choose:
+                await Codeforces.pool.callback(cog, ctx, 'RANDOM')
+            choose.assert_called_once_with([new_prob, old_prob])
+            assert (await bot.user_db.check_challenge(ctx.author.id))[2] == 'New Pool'
+
+        # 6) Complete via ;gotgud -> awards +500 points (89) and removes from pool
+        new_ac = _make_submission(new_prob, verdict='OK')
+        with (
+            patch(
+                'tle.util.codeforces_common.resolve_handles',
+                AsyncMock(return_value=('tourist',)),
+            ),
+            patch(
+                'tle.util.codeforces_api.user.status',
+                AsyncMock(return_value=[direct_ac, new_ac]),
+            ),
+        ):
+            await Codeforces.gotgud.callback(cog, ctx)
+
+        (leaderboard,) = await bot.user_db.get_gudgitters()
+        assert leaderboard.score == 89
+        assert [r.problem_name for r in await bot.user_db.get_pool(ctx.author.id)] == [
+            'Old Pool'
+        ]
+
+    async def test_pool_skip_does_not_return_after_replace(self, cog_env):
+        cog, ctx, bot, _ = cog_env
+        old_prob = _make_problem(contestId=1, index='A', name='Old Active', rating=3000)
+        new_prob = _make_problem(contestId=2, index='A', name='Fresh Pool', rating=3000)
+        bot.cf_cache.problem_cache.problems = [old_prob, new_prob]
+        bot.cf_cache.problem_cache.problem_by_name = {
+            old_prob.name: old_prob,
+            new_prob.name: new_prob,
+        }
+        await bot.user_db.add_to_pool(ctx.author.id, [old_prob])
+
+        with (
+            patch(
+                'tle.util.codeforces_common.resolve_handles',
+                AsyncMock(return_value=('tourist',)),
+            ),
+            patch('tle.util.codeforces_api.user.status', AsyncMock(return_value=[])),
+            patch(
+                'tle.util.codeforces_common.is_nonstandard_problem', return_value=False
+            ),
+            patch('tle.util.codeforces_common.is_contest_writer', return_value=False),
+        ):
+            await Codeforces.pool.callback(cog, ctx, '1')
+            assert (await bot.user_db.check_challenge(ctx.author.id))[2] == 'Old Active'
+
+            # Replace pool with Fresh Pool while Old Active is active
+            bot.cf_cache.problem_cache.problems = [new_prob]
+            await Codeforces.fillpool.callback(cog, ctx, 1, 0, True)
+
+            # Skip Old Active -> must NOT come back to the replaced pool
+            fixed_now = datetime.datetime.now() + datetime.timedelta(hours=4)
+            with patch('tle.cogs.codeforces.datetime') as mock_dt:
+                mock_dt.datetime.now.return_value = fixed_now
+                await Codeforces.nogud.callback(cog, ctx)
+
+        assert [r.problem_name for r in await bot.user_db.get_pool(ctx.author.id)] == [
+            'Fresh Pool'
+        ]
+
+    async def test_pool_empty_and_invalid_choice(self, cog_env):
+        cog, ctx, _, _ = cog_env
+        with pytest.raises(
+            CodeforcesCogError, match='Choose a problem number or use random.'
+        ):
+            await Codeforces.pool.callback(cog, ctx, 'invalid')
+
+        with (
+            patch(
+                'tle.util.codeforces_common.resolve_handles',
+                AsyncMock(return_value=('tourist',)),
+            ),
+            patch('tle.util.codeforces_api.user.status', AsyncMock(return_value=[])),
+            pytest.raises(CodeforcesCogError, match='Your problem pool is empty'),
+        ):
+            await Codeforces.pool.callback(cog, ctx)
 
 
 # --- active_challenge ---
