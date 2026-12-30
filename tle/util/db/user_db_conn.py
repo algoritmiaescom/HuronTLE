@@ -203,6 +203,15 @@ class UserDbConn:
             )
         """)
         await self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS "user_pool" (
+                "user_id" TEXT NOT NULL,
+                "problem_name" TEXT NOT NULL,
+                "contest_id" INTEGER NOT NULL,
+                "p_index" TEXT NOT NULL,
+                PRIMARY KEY ("user_id", "problem_name")
+            )
+        """)
+        await self.conn.execute("""
             CREATE TABLE IF NOT EXISTS "reminder" (
                 guild_id TEXT PRIMARY KEY,
                 channel_id TEXT,
@@ -560,6 +569,63 @@ class UserDbConn:
             return 0
         await self.conn.commit()
         return 1
+
+    async def get_pool(self, user_id: int | str) -> list[Any]:
+        query = """
+            SELECT problem_name, contest_id, p_index
+            FROM user_pool
+            WHERE user_id = ?
+        """
+        cursor = await self.conn.execute(query, (user_id,))
+        return await cursor.fetchall()
+
+    async def add_to_pool(self, user_id: int | str, problems: Sequence[Any]) -> int:
+        if not problems:
+            return 0
+        query = """
+            INSERT OR IGNORE INTO user_pool
+            (user_id, problem_name, contest_id, p_index)
+            VALUES (?, ?, ?, ?)
+        """
+        rows = [(user_id, prob.name, prob.contestId, prob.index) for prob in problems]
+        cursor = await self.conn.executemany(query, rows)
+        await self.conn.commit()
+        return cursor.rowcount
+
+    async def replace_pool(self, user_id: int | str, problems: Sequence[Any]) -> int:
+        delete_query = 'DELETE FROM user_pool WHERE user_id = ?'
+        insert_query = """
+            INSERT OR IGNORE INTO user_pool
+            (user_id, problem_name, contest_id, p_index)
+            VALUES (?, ?, ?, ?)
+        """
+        rows = [(user_id, prob.name, prob.contestId, prob.index) for prob in problems]
+        await self.conn.execute('BEGIN IMMEDIATE')
+        try:
+            await self.conn.execute(delete_query, (user_id,))
+            rc = 0
+            if rows:
+                cursor = await self.conn.executemany(insert_query, rows)
+                rc = cursor.rowcount
+            await self.conn.commit()
+            return rc
+        except BaseException:
+            await self.conn.rollback()
+            raise
+
+    async def remove_from_pool(
+        self, user_id: int | str, problem_names: Sequence[str]
+    ) -> int:
+        if not problem_names:
+            return 0
+        placeholders = ', '.join(['?'] * len(problem_names))
+        query = f"""
+            DELETE FROM user_pool
+            WHERE user_id = ? AND problem_name IN ({placeholders})
+        """
+        cursor = await self.conn.execute(query, (user_id, *problem_names))
+        await self.conn.commit()
+        return cursor.rowcount
 
     async def cache_cf_user(self, user: Any) -> int:
         query = """
